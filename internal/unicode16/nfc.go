@@ -51,6 +51,50 @@ func init() {
 		b, _ := strconv.Atoi(p[1])
 		compose[[2]rune{rune(a), rune(b)}] = v
 	}
+	// The ASCII fast paths below rely on these properties of the pinned tables:
+	// no ASCII scalar decomposes or has a nonzero combining class, no two ASCII
+	// scalars compose, and folding changes exactly A-Z to a-z.
+	for r := rune(0); r < 0x80; r++ {
+		if _, ok := decomp[r]; ok || ccc[r] != 0 {
+			panic("pinned Unicode 16 tables decompose an ASCII scalar")
+		}
+		folded, ok := fold[r]
+		if ok != (r >= 'A' && r <= 'Z') || ok && (len(folded) != 1 || folded[0] != r+'a'-'A') {
+			panic("pinned Unicode 16 tables fold ASCII other than A-Z")
+		}
+	}
+	for pair := range compose {
+		if pair[0] < 0x80 && pair[1] < 0x80 {
+			panic("pinned Unicode 16 tables compose two ASCII scalars")
+		}
+	}
+}
+
+// ascii reports whether s holds only ASCII bytes. For such a string NFC is the
+// identity and full case folding lowers A-Z; init proves both against the
+// pinned tables. Protocol control paths are ASCII and are normalized many
+// times per operation.
+func ascii(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+func asciiFold(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 const (
@@ -95,6 +139,12 @@ func composition(a, b rune) (rune, bool) {
 
 // NFC expects a valid UTF-8 component bounded by the caller's path policy.
 func NFC(s string) string {
+	if ascii(s) {
+		return s
+	}
+	return nfc(s)
+}
+func nfc(s string) string {
 	decomposed := []rune{}
 	for _, r := range s {
 		decomposed = appendDecomposed(decomposed, r)
@@ -130,6 +180,12 @@ func NFC(s string) string {
 
 // Fold applies Unicode 16 Default Full Case Folding (C/F only, never Turkic T).
 func Fold(s string) string {
+	if ascii(s) {
+		return asciiFold(s)
+	}
+	return fullFold(s)
+}
+func fullFold(s string) string {
 	out := []rune{}
 	for _, r := range s {
 		if v, ok := fold[r]; ok {
@@ -140,4 +196,9 @@ func Fold(s string) string {
 	}
 	return string(out)
 }
-func CollisionKey(s string) string { return NFC(Fold(NFC(s))) }
+func CollisionKey(s string) string {
+	if ascii(s) {
+		return asciiFold(s)
+	}
+	return NFC(Fold(NFC(s)))
+}
