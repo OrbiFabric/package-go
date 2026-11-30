@@ -76,6 +76,42 @@ func ReadBounded(ctx context.Context, r io.Reader, max int64) ([]byte, error) {
 	return b, nil
 }
 
+// readBoundedListed is ReadBounded for a stream whose size the snapshot listed.
+// The Host can reauthorize its source on each Read; reading into one buffer of
+// the listed size takes one Read for the bytes and one for EOF instead of the
+// many that a growing buffer takes. A stream that differs from its listing is
+// still read to EOF or to max+1 bytes, exactly like ReadBounded.
+func readBoundedListed(ctx context.Context, r io.Reader, max, listed int64) ([]byte, error) {
+	if listed < 0 || listed >= max {
+		return ReadBounded(ctx, r, max)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil input stream")
+	}
+	limited := io.LimitReader(contextReader{ctx, r}, max+1)
+	b := make([]byte, 0, listed+1)
+	for {
+		if len(b) == cap(b) {
+			b = append(b, 0)[:len(b)]
+		}
+		n, err := limited.Read(b[len(b):cap(b)])
+		b = b[:len(b)+n]
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if int64(len(b)) > max {
+		return nil, protocolError(ReasonResourceLimit, "input exceeds byte limit")
+	}
+	return b, nil
+}
+
 // The Host can reauthorize its source on each Read. Larger bounded blocks
 // amortize that cost when the SDK hashes content without delivering bytes.
 func hashReadBuffer(size int64) []byte {

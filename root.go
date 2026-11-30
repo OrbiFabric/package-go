@@ -181,7 +181,7 @@ func readRootBytes(ctx context.Context, source TreeReader, nodes map[string]Tree
 	if r == nil {
 		return nil, schemaError("missing control stream")
 	}
-	b, readErr := ReadBounded(ctx, r, max)
+	b, readErr := readBoundedListed(ctx, r, max, e.Size)
 	closeErr := r.Close()
 	if readErr != nil {
 		return nil, readErr
