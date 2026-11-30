@@ -21,6 +21,22 @@ type VerificationOptions struct {
 	// ProveCompleteness also executes the full proof for a Core-only input.
 	// Complete-labelled input always requires it; labels never prove FULL.
 	ProveCompleteness bool
+	// Committed limits which committed content objects are read and hashed.
+	// Nil verifies every object, as a full verification must. Otherwise only
+	// the objects referenced by the listed Versions are verified; an empty list
+	// verifies none. Every Version's documents, lineage and identities, and
+	// signatures and evidence, are checked either way.
+	//
+	// A scoped verification makes no claim about the whole Package: it never
+	// reports VALID committed integrity or FULL history. A problem it finds in
+	// a selected object is reported exactly as a full verification reports it.
+	Committed *CommittedScope
+}
+
+// CommittedScope selects committed Versions whose content objects a scoped
+// verification reads. Each listed Version must be in the verified history.
+type CommittedScope struct {
+	Versions []VersionID
 }
 
 // Verification retains individual content/signature/evidence observations.
@@ -30,6 +46,39 @@ type Verification struct {
 	Content    ContentVerification
 	Signatures SignatureVerification
 	Evidence   EvidenceVerification
+	// Committed is the scope that was verified; nil for a full verification.
+	Committed *CommittedScope
+}
+
+// scopedContents returns the content objects referenced by the selected
+// Versions, or nil for a full verification.
+func scopedContents(h History, scope *CommittedScope) (map[ContentID]ContentObjectRef, error) {
+	if scope == nil {
+		return nil, nil
+	}
+	selected := map[VersionID]bool{}
+	for _, id := range scope.Versions {
+		if err := UUID(id).Validate(); err != nil {
+			return nil, err
+		}
+		selected[id] = true
+	}
+	out := map[ContentID]ContentObjectRef{}
+	for _, v := range h.Versions {
+		if !selected[v.Version.VersionID] {
+			continue
+		}
+		delete(selected, v.Version.VersionID)
+		for _, e := range v.Manifest.Entries {
+			if e.Kind == "file" {
+				out[e.ContentID] = ContentObjectRef{e.ContentID, e.Size}
+			}
+		}
+	}
+	if len(selected) != 0 {
+		return nil, errors.New("scoped verification names a Version outside the verified history")
+	}
+	return out, nil
 }
 
 // Verify owns one explicitly selected snapshot and performs no network,
@@ -115,12 +164,23 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 			return out, err
 		}
 	}
+	scoped, err := scopedContents(h, options.Committed)
+	if err != nil {
+		return out, err
+	}
+	if options.Committed != nil {
+		out.Committed = &CommittedScope{Versions: slices.Clone(options.Committed.Versions)}
+	}
 	out.Result.Structure = StructureValid
-	out.Content, err = verifyCommittedContent(ctx, snapshot, h, l)
+	out.Content, err = verifyContentObjects(ctx, snapshot, h, l, scoped)
 	if err != nil {
 		return out, err
 	}
 	out.Result.CommittedIntegrity = out.Content.Integrity
+	if scoped != nil && out.Content.Integrity == IntegrityValid {
+		// Selected objects are valid; the others were not read.
+		out.Result.CommittedIntegrity = IntegrityNotChecked
+	}
 	mergeVerificationReasons(&out.Result, out.Content.ReasonCodes)
 	signingPresent, evidencePresent := false, false
 	for _, entry := range root.Entries {
@@ -168,7 +228,15 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 	for _, v := range h.Versions {
 		complete = complete || containsText(v.Version.Profiles, ProfileComplete)
 	}
-	if complete || options.ProveCompleteness {
+	if scoped != nil {
+		// Only an invalid selected object says anything about the whole history.
+		if len(out.Content.Invalid) != 0 {
+			out.Result.HistoryCompleteness = HistoryInvalid
+		}
+		if complete && len(memory.MissingPaths) != 0 {
+			out.Result.AddReason(ReasonInvalidMetadata)
+		}
+	} else if complete || options.ProveCompleteness {
 		// Uninterpreted optional evidence cannot establish embedded presence.
 		if memoryChecked && out.Result.Evidence != EvidenceNotChecked {
 			out.Result.HistoryCompleteness = HistoryFull

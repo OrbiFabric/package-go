@@ -47,6 +47,12 @@ func VerifyCommittedContent(ctx context.Context, source TreeReader, l Limits, su
 	return verifyCommittedContent(ctx, source, h, l)
 }
 func verifyCommittedContent(ctx context.Context, source TreeReader, h History, l Limits) (ContentVerification, error) {
+	return verifyContentObjects(ctx, source, h, l, nil)
+}
+
+// verifyContentObjects verifies every object when scoped is nil, and otherwise
+// exactly the scoped objects. Object paths are validated either way.
+func verifyContentObjects(ctx context.Context, source TreeReader, h History, l Limits, scoped map[ContentID]ContentObjectRef) (ContentVerification, error) {
 	report := ContentVerification{Integrity: IntegrityNotChecked, HistoryCompleteness: HistoryNotChecked, Verified: []ContentID{}, Missing: []ContentID{}, Invalid: []ContentID{}, ReasonCodes: []ReasonCode{}}
 	if err := l.Validate(); err != nil {
 		return report, err
@@ -60,10 +66,14 @@ func verifyCommittedContent(ctx context.Context, source TreeReader, h History, l
 		if err := ref.ContentID.Validate(); err != nil {
 			return report, err
 		}
+		if _, selected := scoped[ref.ContentID]; scoped != nil && !selected {
+			continue
+		}
 		refs[ref.ContentID] = ref
 		required[ref.ContentID] = true
 	}
 	// Extra objects are not exempt: their path name must commit their raw bytes.
+	// A scoped verification validates their names but does not read them.
 	for _, e := range h.Root.Entries {
 		if e.Kind == "file" && strings.HasPrefix(e.Path, ".packtell/objects/sha256/") {
 			parts := strings.Split(e.Path, "/")
@@ -71,7 +81,7 @@ func verifyCommittedContent(ctx context.Context, source TreeReader, h History, l
 				return report, schemaError("invalid object path")
 			}
 			id := ContentID("sha256:" + parts[4])
-			if _, known := refs[id]; !known {
+			if _, known := refs[id]; !known && scoped == nil {
 				refs[id] = ContentObjectRef{id, e.Size}
 			}
 		}
