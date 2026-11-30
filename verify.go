@@ -35,8 +35,15 @@ type VerificationOptions struct {
 
 // CommittedScope selects committed Versions whose content objects a scoped
 // verification reads. Each listed Version must be in the verified history.
+//
+// Except removes the objects that the listed Versions share with other
+// Versions: an object referenced by any Except Version is not read. A freeze
+// names its new Version and excepts the parent, so it reads exactly the
+// content the new Version adds; what it shares with its parent was verified
+// when the parent was frozen and has not changed since.
 type CommittedScope struct {
 	Versions []VersionID
+	Except   []VersionID
 }
 
 // Verification retains individual content/signature/evidence observations.
@@ -56,27 +63,43 @@ func scopedContents(h History, scope *CommittedScope) (map[ContentID]ContentObje
 	if scope == nil {
 		return nil, nil
 	}
-	selected := map[VersionID]bool{}
-	for _, id := range scope.Versions {
-		if err := UUID(id).Validate(); err != nil {
-			return nil, err
+	selected, excepted := map[VersionID]bool{}, map[VersionID]bool{}
+	for _, list := range []struct {
+		ids []VersionID
+		set map[VersionID]bool
+	}{{scope.Versions, selected}, {scope.Except, excepted}} {
+		for _, id := range list.ids {
+			if err := UUID(id).Validate(); err != nil {
+				return nil, err
+			}
+			list.set[id] = true
 		}
-		selected[id] = true
 	}
-	out := map[ContentID]ContentObjectRef{}
+	out, shared := map[ContentID]ContentObjectRef{}, map[ContentID]bool{}
 	for _, v := range h.Versions {
-		if !selected[v.Version.VersionID] {
+		id := v.Version.VersionID
+		if !selected[id] && !excepted[id] {
 			continue
 		}
-		delete(selected, v.Version.VersionID)
 		for _, e := range v.Manifest.Entries {
-			if e.Kind == "file" {
+			if e.Kind != "file" {
+				continue
+			}
+			if selected[id] {
 				out[e.ContentID] = ContentObjectRef{e.ContentID, e.Size}
 			}
+			if excepted[id] {
+				shared[e.ContentID] = true
+			}
 		}
+		delete(selected, id)
+		delete(excepted, id)
 	}
-	if len(selected) != 0 {
+	if len(selected) != 0 || len(excepted) != 0 {
 		return nil, errors.New("scoped verification names a Version outside the verified history")
+	}
+	for id := range shared {
+		delete(out, id)
 	}
 	return out, nil
 }
@@ -169,7 +192,7 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 		return out, err
 	}
 	if options.Committed != nil {
-		out.Committed = &CommittedScope{Versions: slices.Clone(options.Committed.Versions)}
+		out.Committed = &CommittedScope{Versions: slices.Clone(options.Committed.Versions), Except: slices.Clone(options.Committed.Except)}
 	}
 	out.Result.Structure = StructureValid
 	out.Content, err = verifyContentObjects(ctx, snapshot, h, l, scoped)
