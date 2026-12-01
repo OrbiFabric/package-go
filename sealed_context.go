@@ -312,8 +312,15 @@ func parseSealedContext(v any) (SealedContext, error) {
 	return out, nil
 }
 
-// sealedSpace is the ECMA-262 \S complement the schema's tag pattern uses.
-func sealedSpace(r rune) bool { return unicode.IsSpace(r) || r == 0xFEFF }
+// sealedSpace is ECMA-262 \s (WhiteSpace and LineTerminator), the class the
+// schema's tag pattern uses. Unlike unicode.IsSpace it excludes U+0085.
+func sealedSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x00A0, 0xFEFF, 0x2028, 0x2029:
+		return true
+	}
+	return unicode.Is(unicode.Zs, r)
+}
 
 // checkSealedContextScopes applies the PKG-VDELIV-051 resolution rules.
 func checkSealedContextScopes(ctx context.Context, c SealedContext, v Version, m Manifest, l Limits) error {

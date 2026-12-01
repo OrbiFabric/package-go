@@ -279,7 +279,7 @@ func commitVersion(ctx context.Context, host CommitHost, request CommitRequest, 
 			}
 		}
 	} else {
-		out.Content, err = stageReferencedContent(ctx, tx, record.Manifest, paths, existing, l)
+		out.Content, err = stageReferencedContent(ctx, tx, record.Manifest, paths, base.contents, existing, l)
 		if err != nil {
 			return out, err
 		}

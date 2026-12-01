@@ -183,3 +183,11 @@ func TestHostFactsUnbornFreeze(t *testing.T) {
 		}
 	}
 }
+
+// U+0085 is not in ECMA-262 \s, so the schema's tag pattern accepts it.
+func TestSealedContextTagWhitespaceFollowsSchema(t *testing.T) {
+	var sealed pkg.SealedMetadata
+	if err := sealed.SetSealedContext(pkg.SealedContext{Tags: []string{"a\u0085"}}); err != nil {
+		t.Fatal("tag ending in U+0085 refused:", err)
+	}
+}

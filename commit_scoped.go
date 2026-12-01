@@ -20,7 +20,9 @@ type CommitOptions struct {
 	// SDK then reads only format.json, package.json, HEAD and the parent's
 	// version.json/manifest.json (none for an unborn HEAD); it opens no other
 	// Version document, no verification/evidence file and no portable memory.
-	// The Host is the authority for the lineage and identities it supplies.
+	// The Host is trusted for the lineage above the parent and for the
+	// completeness of ParentFacts.KnownIDs; see that field for the consequence
+	// of an incomplete set.
 	Parent *ParentFacts
 	// Working, when set, lets the Host skip hashing Working files it asserts
 	// are unchanged. The skipped paths are returned as UncheckedWorking.
@@ -38,11 +40,21 @@ type ParentFacts struct {
 	// Ordinal is the registered ordinal of the HEAD Version, 0 when unborn.
 	// It must equal the ordinal in the parent's version.json.
 	Ordinal int64
-	// KnownIDs is the Package's historical identity reservation set: the
-	// Package, every committed Version, every file/folder entry identity ever
-	// committed (including removed entries) and every signature/evidence ID.
-	// Portable-memory IDs are passed in CommitRequest.ReservedIDs. Identities
-	// of the parent manifest and the parent Version are added by the SDK.
+	// KnownIDs is the Package's complete historical identity reservation set:
+	// the Package, every committed Version, every file/folder entry identity
+	// ever committed (including entries removed before the parent) and every
+	// signature/evidence ID. Portable-memory IDs are passed in
+	// CommitRequest.ReservedIDs.
+	//
+	// The Host is trusted for completeness. The SDK rejects a set that omits
+	// the Package, the parent Version or a parent manifest entry, or gives an
+	// ID two kinds, but it cannot see older Versions. If an older identity is
+	// missing, a Working entry may reuse it with another kind (or a non-entry
+	// ID may become an entry); the freeze then succeeds and publishes an
+	// immutable Version that full Verify reports INVALID, which cannot be
+	// repaired. Hosts must therefore record the set in the same transaction
+	// that registers each Version or attestation, enable Parent only after
+	// the set is backfilled for the Package, and otherwise pass Parent == nil.
 	KnownIDs []KnownID
 }
 
@@ -72,6 +84,12 @@ type KnownID struct {
 // it is staged and a reused object is still hashed in place, so a stale fact
 // can only select which bytes are frozen, never admit bytes that disagree with
 // their ContentID.
+//
+// The Host is trusted that each same-size Unchanged file still has the stated
+// ContentID. If it does not, the freeze records the indexed content for that
+// path instead of the current bytes (which a later Scan reports as DIRTY).
+// Hosts must not present the new Version as matching the current Working bytes
+// for CommitResult.UncheckedWorking paths, and must keep or surface that list.
 type WorkingView struct {
 	Unchanged map[string]ContentObjectRef
 }
@@ -263,17 +281,14 @@ func baseFromParentFacts(ctx context.Context, root RootInspection, facts ParentF
 			}
 		}
 	}
-	if len(facts.KnownIDs) > l.MaxEntries {
-		return commitBase{}, protocolError(ReasonResourceLimit, "historical entity count")
+	// Allocation bound only. Parity with ReadHistory is the distinct
+	// file/folder count checked below (IdentityInventory, MaxEntries); the
+	// non-entry IDs (Package, Versions, signatures, evidence) each name a
+	// listed control path, which the Root listing already bounds by MaxEntries.
+	if len(facts.KnownIDs) > 2*l.MaxEntries {
+		return commitBase{}, protocolError(ReasonResourceLimit, "known identity list")
 	}
 	kinds := map[UUID]KnownIDKind{}
-	note := func(id UUID, kind KnownIDKind) error {
-		if prior, ok := kinds[id]; ok && prior != kind {
-			return schemaError("known identity has two kinds")
-		}
-		kinds[id] = kind
-		return nil
-	}
 	for _, known := range facts.KnownIDs {
 		if err := ctx.Err(); err != nil {
 			return commitBase{}, err
@@ -286,22 +301,39 @@ func baseFromParentFacts(ctx context.Context, root RootInspection, facts ParentF
 		default:
 			return commitBase{}, schemaError("unknown identity kind")
 		}
-		if err := note(known.ID, known.Kind); err != nil {
-			return commitBase{}, err
+		if prior, ok := kinds[known.ID]; ok && prior != known.Kind {
+			return commitBase{}, schemaError("known identity has two kinds")
 		}
+		kinds[known.ID] = known.Kind
 	}
-	if err := note(UUID(packageID), KnownPackage); err != nil {
-		return commitBase{}, err
+	// The SDK cannot prove the set complete without reading history, but it
+	// rejects a set that omits what the documents it already opened name.
+	require := func(id UUID, kind KnownIDKind) error {
+		prior, ok := kinds[id]
+		if !ok {
+			return schemaError("Host known IDs omit an identity of the parent Version")
+		}
+		if prior != kind {
+			return schemaError("known identity has two kinds")
+		}
+		return nil
 	}
 	if root.HeadVersion != nil {
-		if err := note(UUID(root.HeadVersion.VersionID), KnownVersion); err != nil {
+		if err := require(UUID(packageID), KnownPackage); err != nil {
+			return commitBase{}, err
+		}
+		if err := require(UUID(root.HeadVersion.VersionID), KnownVersion); err != nil {
 			return commitBase{}, err
 		}
 		for _, e := range root.HeadManifest.Entries {
-			if err := note(e.ID(), KnownIDKind(e.Kind)); err != nil {
+			if err := require(e.ID(), KnownIDKind(e.Kind)); err != nil {
 				return commitBase{}, err
 			}
 		}
+	} else if prior, ok := kinds[UUID(packageID)]; ok && prior != KnownPackage {
+		return commitBase{}, schemaError("known identity has two kinds")
+	} else {
+		kinds[UUID(packageID)] = KnownPackage
 	}
 	old := map[UUID]Entry{}
 	nonEntries := map[UUID]bool{}
@@ -350,7 +382,11 @@ func baseFromParentFacts(ctx context.Context, root RootInspection, facts ParentF
 // stageReferencedContent verifies every distinct object of the new manifest:
 // reused committed objects are hashed in place first, then new objects are
 // staged from Working with their hash checked before the stream is closed.
-func stageReferencedContent(ctx context.Context, tx CommitTransaction, manifest Manifest, paths map[UUID]string, existing map[ContentID]int64, l Limits) (VerifiedContentSet, error) {
+// committed holds sizes recorded by Version documents; existing additionally
+// holds listed object files. Only a document size conflict is a schema error:
+// an object file whose listed size disagrees is hashed against the committed
+// size and so reports ErrExistingObjectCorrupt.
+func stageReferencedContent(ctx context.Context, tx CommitTransaction, manifest Manifest, paths map[UUID]string, committed, existing map[ContentID]int64, l Limits) (VerifiedContentSet, error) {
 	refs := map[ContentID]ContentObjectRef{}
 	source := map[ContentID]string{}
 	for _, e := range manifest.Entries {
@@ -372,11 +408,10 @@ func stageReferencedContent(ctx context.Context, tx CommitTransaction, manifest 
 	}
 	sortContentRefs(out.Refs)
 	for _, ref := range out.Refs {
-		size, known := existing[ref.ContentID]
-		if !known {
+		if _, known := existing[ref.ContentID]; !known {
 			continue
 		}
-		if size != ref.Size {
+		if size, recorded := committed[ref.ContentID]; recorded && size != ref.Size {
 			return VerifiedContentSet{}, schemaError("new manifest changes historical ContentID size")
 		}
 		if err := verifyExistingObject(ctx, tx, ref, l); err != nil {

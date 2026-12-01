@@ -220,6 +220,18 @@ func TestCommitVersionRejectsCorruptReusedObject(t *testing.T) {
 			if slices.Contains(host.operations, "publish") || slices.Contains(host.operations, "version-stage") || !slices.Contains(host.operations, "abort") {
 				t.Fatalf("operations %v", host.operations)
 			}
+			// A truncated reused object (listed with its short size) is the
+			// same corruption, not a schema error.
+			s = historyFixture(t)
+			s.setFile(hello, []byte("hel"))
+			s.addFile("added.txt", []byte("fresh\n"))
+			options = freezeOptions(t, s, mode)
+			before = controlSnapshot(s)
+			host = newCommitHost(s)
+			_, err = pkg.CommitVersion(context.Background(), host, request(headOf(t, s)), options, pkg.DefaultLimits(), supportAllVocabulary())
+			if !errors.Is(err, pkg.ErrExistingObjectCorrupt) || !errors.As(err, &p) || p.Code != pkg.ReasonObjectHashMismatch || !reflect.DeepEqual(controlSnapshot(s), before) || slices.Contains(host.operations, "publish") {
+				t.Fatalf("truncated reused object: %v", err)
+			}
 			// A missing reused object is a different, also blocking, failure.
 			s = historyFixture(t)
 			s.remove(hello)
@@ -280,6 +292,15 @@ func TestHostParentFactsAreChecked(t *testing.T) {
 		"unknown kind": func(f *pkg.ParentFacts, _ *pkg.CommitRequest) { f.KnownIDs[0].Kind = "note" },
 		"parent kind clash": func(f *pkg.ParentFacts, _ *pkg.CommitRequest) {
 			f.KnownIDs = []pkg.KnownID{{ID: pkg.UUID(fileID), Kind: pkg.KnownSignature}}
+		},
+		"omits parent entry": func(f *pkg.ParentFacts, _ *pkg.CommitRequest) {
+			f.KnownIDs = slices.DeleteFunc(f.KnownIDs, func(k pkg.KnownID) bool { return k.ID == pkg.UUID(fileID) })
+		},
+		"omits parent Version": func(f *pkg.ParentFacts, _ *pkg.CommitRequest) {
+			f.KnownIDs = slices.DeleteFunc(f.KnownIDs, func(k pkg.KnownID) bool { return pkg.HEAD(k.ID) == f.HEAD })
+		},
+		"omits Package": func(f *pkg.ParentFacts, _ *pkg.CommitRequest) {
+			f.KnownIDs = slices.DeleteFunc(f.KnownIDs, func(k pkg.KnownID) bool { return k.Kind == pkg.KnownPackage })
 		},
 		"version as entry": func(f *pkg.ParentFacts, r *pkg.CommitRequest) {
 			r.Tracking = map[string]pkg.UUID{"hello.txt": pkg.UUID(versionID)}
@@ -416,5 +437,37 @@ func TestEncodePortableMemoryMatchesInternalEncoder(t *testing.T) {
 	memory.Tags.Revisions = append(memory.Tags.Revisions, pkg.TagRevision{Revision: 99, Tag: " bad", Action: "add", OccurredAt: "x"})
 	if _, err = pkg.EncodePortableMemory(context.Background(), memory, pkg.DefaultLimits()); err == nil {
 		t.Fatal("schema-invalid memory encoded")
+	}
+}
+
+// Pins the documented SDK-2 trust boundary: the SDK cannot see identities
+// older than the parent, so an incomplete Host KnownIDs set lets a freeze
+// succeed and publish a Version that full verification reports INVALID.
+// Changing this behaviour must be deliberate (see docs/scoped-freeze.md).
+func TestIncompleteKnownIDsAreTheHostsResponsibility(t *testing.T) {
+	s, h := sealedFixture(t)
+	removed := oldFileID(t, h) // a file entry of V2, absent from the parent V3
+	facts := hostFacts(t, s)
+	facts.KnownIDs = slices.DeleteFunc(facts.KnownIDs, func(k pkg.KnownID) bool { return k.ID == removed })
+	s.entries = append(s.entries, pkg.TreeEntry{Path: "reused-id", Kind: "directory"})
+	r := request(headOf(t, s))
+	r.Tracking = map[string]pkg.UUID{"reused-id": removed}
+	if _, err := pkg.CommitVersion(context.Background(), newCommitHost(s), r, pkg.CommitOptions{Parent: &facts}, pkg.DefaultLimits(), supportAllVocabulary()); err != nil {
+		t.Fatal("freeze unexpectedly detected the omission:", err)
+	}
+	out, err := pkg.Verify(context.Background(), s, pkg.DefaultLimits(), pkg.VerificationOptions{Support: supportAllVocabulary(), ProveCompleteness: true})
+	if err == nil || out.Result.Structure != pkg.StructureInvalid {
+		t.Fatalf("full verification did not report the kind change: %+v %v", out.Result, err)
+	}
+	// The complete set rejects the same freeze before anything is staged.
+	s, h = sealedFixture(t)
+	removed = oldFileID(t, h)
+	facts = hostFacts(t, s)
+	s.entries = append(s.entries, pkg.TreeEntry{Path: "reused-id", Kind: "directory"})
+	before := controlSnapshot(s)
+	r = request(headOf(t, s))
+	r.Tracking = map[string]pkg.UUID{"reused-id": removed}
+	if _, err = pkg.CommitVersion(context.Background(), newCommitHost(s), r, pkg.CommitOptions{Parent: &facts}, pkg.DefaultLimits(), supportAllVocabulary()); err == nil || !reflect.DeepEqual(controlSnapshot(s), before) {
+		t.Fatal("complete KnownIDs did not prevent the kind change", err)
 	}
 }
