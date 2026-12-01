@@ -48,6 +48,40 @@ type Verification struct {
 	Evidence   EvidenceVerification
 	// Committed is the scope that was verified; nil for a full verification.
 	Committed *CommittedScope
+	// Scope states explicitly which committed objects this result covers.
+	Scope VerificationScope
+}
+
+// ScopeKind names the committed-object coverage of a verification result.
+type ScopeKind string
+
+const (
+	// ScopeComplete: every committed object (and extra object) was in scope.
+	// Whether the history is FULL is still only Result.HistoryCompleteness.
+	ScopeComplete ScopeKind = "COMPLETE"
+	// ScopeVersionScoped: only the objects referenced by Versions were in
+	// scope. Objects referenced only by other Versions were not read.
+	ScopeVersionScoped ScopeKind = "VERSION_SCOPED"
+)
+
+// VerificationScope is the explicit coverage of a Verification or CommitResult.
+// Callers must not infer full-history validity from reason code OK or from any
+// VALID sub-result: only a COMPLETE scope with HistoryCompleteness FULL says
+// anything about the whole Package, and a VERSION_SCOPED result says nothing
+// about objects outside Versions.
+type VerificationScope struct {
+	Kind     ScopeKind
+	Versions []VersionID // VERSION_SCOPED only
+}
+
+// IsComplete reports whether every committed object was in scope.
+func (s VerificationScope) IsComplete() bool { return s.Kind == ScopeComplete }
+
+func scopeOf(committed *CommittedScope) VerificationScope {
+	if committed == nil {
+		return VerificationScope{Kind: ScopeComplete}
+	}
+	return VerificationScope{Kind: ScopeVersionScoped, Versions: slices.Clone(committed.Versions)}
 }
 
 // scopedContents returns the content objects referenced by the selected
@@ -92,6 +126,7 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 		if errors.As(err, &p) {
 			out.Result.AddReason(p.Code)
 		}
+		out.Scope = scopeOf(options.Committed)
 	}()
 	if err = l.Validate(); err != nil {
 		return out, err

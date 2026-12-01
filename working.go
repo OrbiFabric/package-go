@@ -52,6 +52,11 @@ type WorkingScan struct {
 	State   WorkingState
 	Entries []WorkingEntry
 	Changes []Change
+	// Unchecked lists, in Root order, the payload files whose ContentID came
+	// from a Host-supplied WorkingView instead of being hashed by this scan.
+	// It is empty for Scan. A nonempty list means the scan proves nothing
+	// about the current bytes of those paths.
+	Unchecked []string
 }
 
 // Scan checks safe Root/control paths, reads stable raw payload bytes and diffs
@@ -91,11 +96,40 @@ func Scan(ctx context.Context, source SnapshotSource, l Limits, support Capabili
 			out.State = WorkingUnreadable
 			out.Entries = nil
 			out.Changes = nil
+			out.Unchecked = nil
 		}
 	}()
 	out.Root, err = ReadRoot(ctx, snapshot, l, support)
 	if err != nil {
 		return out, err
+	}
+	return scanObserved(ctx, snapshot, out.Root, l, tracking, nil)
+}
+
+// scanObserved hashes every Working payload file listed by root, except a file
+// whose Host index fact (unchanged) matches its listed size. Such a file keeps
+// the Host ContentID unread and is reported in Unchecked; the caller owns the
+// snapshot lifecycle and stability check.
+func scanObserved(ctx context.Context, snapshot TreeReader, root RootInspection, l Limits, tracking map[string]UUID, unchanged map[string]ContentObjectRef) (out WorkingScan, err error) {
+	out.State = WorkingUnreadable
+	out.Root = root
+	defer func() {
+		if err != nil {
+			out.State = WorkingUnreadable
+			out.Entries, out.Changes, out.Unchecked = nil, nil, nil
+		}
+	}()
+	listed := map[string]TreeEntry{}
+	for _, e := range root.Entries {
+		listed[e.Path] = e
+	}
+	for p, ref := range unchanged {
+		if e, ok := listed[p]; !ok || e.Kind != "file" || p == ".packtell" || strings.HasPrefix(p, ".packtell/") {
+			return out, schemaError("Working view names an absent payload file")
+		}
+		if err = ref.ContentID.Validate(); err != nil {
+			return out, err
+		}
 	}
 	var total int64
 	for _, e := range out.Root.Entries {
@@ -111,6 +145,12 @@ func Scan(ctx context.Context, source SnapshotSource, l Limits, support Capabili
 				return out, protocolError(ReasonResourceLimit, "Working Tree bytes exceed policy")
 			}
 			total += e.Size
+			if ref, known := unchanged[e.Path]; known && ref.Size == e.Size {
+				entry.ContentID = ref.ContentID
+				out.Unchecked = append(out.Unchecked, e.Path)
+				out.Entries = append(out.Entries, entry)
+				continue
+			}
 			r, openErr := snapshot.Open(ctx, e.Path)
 			if openErr != nil {
 				return out, openErr

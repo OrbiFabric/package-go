@@ -72,7 +72,26 @@ func NextOrdinal(parent int64) (int64, error) {
 // writes, makes all objects/documents durable, then publishes HEAD last. Any
 // error returns no success artifact; callers read back authority to resolve an
 // uncertain publication/close failure rather than retrying with a new parent.
-func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limits, support CapabilitySupport) (out CommittedVersion, err error) {
+//
+// Commit reads every committed Version document and hashes every committed
+// object before each freeze. CommitVersion is the referenced-scope variant.
+func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limits, support CapabilitySupport) (CommittedVersion, error) {
+	out, err := commitVersion(ctx, host, request, CommitOptions{}, l, support, true)
+	return out.Committed, err
+}
+
+// CommitVersion creates an unsigned Version like Commit, but verifies exactly
+// the distinct (ContentID, size) pairs referenced by the new manifest: a new
+// object is hashed while it is staged, and a reused committed object is fully
+// hashed in place. Objects referenced only by other Versions are never opened.
+// A reused object with wrong bytes or size fails with ErrExistingObjectCorrupt
+// (a missing or unreadable one with ErrExistingObjectUnavailable) and nothing
+// is published. See CommitOptions for Host-supplied history and Working facts.
+func CommitVersion(ctx context.Context, host CommitHost, request CommitRequest, options CommitOptions, l Limits, support CapabilitySupport) (CommitResult, error) {
+	return commitVersion(ctx, host, request, options, l, support, false)
+}
+
+func commitVersion(ctx context.Context, host CommitHost, request CommitRequest, options CommitOptions, l Limits, support CapabilitySupport, legacy bool) (out CommitResult, err error) {
 	if err = l.Validate(); err != nil {
 		return out, err
 	}
@@ -89,6 +108,9 @@ func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limit
 		return out, schemaError("missing commit Host")
 	}
 	if err = validateCommitFacts(ctx, request, l); err != nil {
+		return out, err
+	}
+	if err = options.validate(request.ExpectedHEAD); err != nil {
 		return out, err
 	}
 	tx, err := host.BeginCommit(ctx)
@@ -113,7 +135,7 @@ func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limit
 			err = errors.Join(err, closeErr)
 		}
 		if err != nil {
-			out = CommittedVersion{}
+			out = CommitResult{}
 		}
 	}()
 	actual, err := tx.ReadHEAD(ctx)
@@ -123,45 +145,79 @@ func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limit
 	if err = CheckExpectedHEAD(request.ExpectedHEAD, actual); err != nil {
 		return out, err
 	}
-	history, err := ReadHistory(ctx, tx, l, support)
-	if err != nil {
-		return out, err
+	var base commitBase
+	if options.Parent == nil {
+		history, err := ReadHistory(ctx, tx, l, support)
+		if err != nil {
+			return out, err
+		}
+		if err = CheckExpectedHEAD(request.ExpectedHEAD, history.Root.HEAD); err != nil {
+			return out, err
+		}
+		memory, err := readPortableMemory(ctx, tx, history, l)
+		if err != nil {
+			return out, err
+		}
+		request.ReservedIDs = append(append([]UUID{}, request.ReservedIDs...), memory.KnownIDs()...)
+		if legacy {
+			coverage, err := verifyCommittedContent(ctx, tx, history, l)
+			if err != nil {
+				return out, err
+			}
+			if coverage.HistoryCompleteness == HistoryInvalid {
+				return out, protocolError(ReasonObjectHashMismatch, "existing object store is invalid")
+			}
+			if coverage.Integrity != IntegrityValid || coverage.HistoryCompleteness == HistoryNotFull {
+				return out, protocolError(ReasonMissingObject, "existing committed objects are unavailable")
+			}
+		}
+		base, err = baseFromHistory(ctx, history, request.ReservedIDs, l)
+		if err != nil {
+			return out, err
+		}
+		out.HistorySource = HistoryFromDocuments
+	} else {
+		root, err := ReadRoot(ctx, tx, l, support)
+		if err != nil {
+			return out, err
+		}
+		if err = CheckExpectedHEAD(request.ExpectedHEAD, root.HEAD); err != nil {
+			return out, err
+		}
+		base, err = baseFromParentFacts(ctx, root, *options.Parent, request.ReservedIDs, l)
+		if err != nil {
+			return out, err
+		}
+		out.HistorySource = HistoryFromHostFacts
 	}
-	if err = CheckExpectedHEAD(request.ExpectedHEAD, history.Root.HEAD); err != nil {
-		return out, err
+	var scan WorkingScan
+	if legacy {
+		scan, err = Scan(ctx, borrowedSnapshotSource{tx}, l, support, request.Tracking)
+	} else {
+		var unchanged map[string]ContentObjectRef
+		if options.Working != nil {
+			unchanged = options.Working.Unchanged
+		}
+		scan, err = scanObserved(ctx, tx, base.root, l, request.Tracking, unchanged)
+		if err == nil {
+			err = tx.CheckStable(ctx)
+		}
 	}
-	memory, err := readPortableMemory(ctx, tx, history, l)
-	if err != nil {
-		return out, err
-	}
-	request.ReservedIDs = append(append([]UUID{}, request.ReservedIDs...), memory.KnownIDs()...)
-	coverage, err := verifyCommittedContent(ctx, tx, history, l)
-	if err != nil {
-		return out, err
-	}
-	if coverage.HistoryCompleteness == HistoryInvalid {
-		return out, protocolError(ReasonObjectHashMismatch, "existing object store is invalid")
-	}
-	if coverage.Integrity != IntegrityValid || coverage.HistoryCompleteness == HistoryNotFull {
-		return out, protocolError(ReasonMissingObject, "existing committed objects are unavailable")
-	}
-	scan, err := Scan(ctx, borrowedSnapshotSource{tx}, l, support, request.Tracking)
 	if err != nil {
 		return out, err
 	}
 	if err = CheckExpectedHEAD(request.ExpectedHEAD, scan.Root.HEAD); err != nil {
 		return out, err
 	}
-	record, paths, err := prepareCommit(ctx, history, scan, request, l, support)
+	record, paths, err := prepareCommit(ctx, base, scan, request, l, support, options.Entropy)
 	if err != nil {
 		return out, err
 	}
 	existing := map[ContentID]int64{}
-	for _, ref := range history.Contents {
-		existing[ref.ContentID] = ref.Size
+	for id, size := range base.contents {
+		existing[id] = size
 	}
-
-	for _, entry := range history.Root.Entries {
+	for _, entry := range base.root.Entries {
 		if entry.Kind == "file" && strings.HasPrefix(entry.Path, ".packtell/objects/sha256/") {
 			parts := strings.Split(entry.Path, "/")
 			existing[ContentID("sha256:"+parts[4])] = entry.Size
@@ -178,7 +234,7 @@ func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limit
 	if int64(len(versionBytes)) > l.MaxJSONBytes || int64(len(manifestBytes)) > l.MaxJSONBytes {
 		return out, protocolError(ReasonResourceLimit, "commit documents exceed JSON policy")
 	}
-	proposed := append([]TreeEntry{}, history.Root.Entries...)
+	proposed := append([]TreeEntry{}, base.root.Entries...)
 	for i := range proposed {
 		if proposed[i].Path == ".packtell/HEAD" {
 			proposed[i].Size = 37
@@ -202,22 +258,29 @@ func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limit
 	if err = validateControlJSONBudget(proposed, l); err != nil {
 		return out, err
 	}
-	staged := map[ContentID]bool{}
-	for _, e := range record.Manifest.Entries {
-		if e.Kind != "file" {
-			continue
-		}
-		if size, known := existing[e.ContentID]; known {
-			if size != e.Size {
-				return out, schemaError("new manifest changes historical ContentID size")
+	if legacy {
+		staged := map[ContentID]bool{}
+		for _, e := range record.Manifest.Entries {
+			if e.Kind != "file" {
+				continue
 			}
-			continue
+			if size, known := existing[e.ContentID]; known {
+				if size != e.Size {
+					return out, schemaError("new manifest changes historical ContentID size")
+				}
+				continue
+			}
+			if staged[e.ContentID] {
+				continue
+			}
+			staged[e.ContentID] = true
+			if err = stageWorkingObject(ctx, tx, paths[e.ID()], ContentObjectRef{e.ContentID, e.Size}, l); err != nil {
+				return out, err
+			}
 		}
-		if staged[e.ContentID] {
-			continue
-		}
-		staged[e.ContentID] = true
-		if err = stageWorkingObject(ctx, tx, paths[e.ID()], ContentObjectRef{e.ContentID, e.Size}, l); err != nil {
+	} else {
+		out.Content, err = stageReferencedContent(ctx, tx, record.Manifest, paths, base.contents, existing, l)
+		if err != nil {
 			return out, err
 		}
 	}
@@ -254,7 +317,14 @@ func Commit(ctx context.Context, host CommitHost, request CommitRequest, l Limit
 	if err = ctx.Err(); err != nil {
 		return out, err
 	}
-	return record, nil
+	out.Committed = record
+	if legacy {
+		out.Scope = VerificationScope{Kind: ScopeComplete}
+	} else {
+		out.Scope = VerificationScope{Kind: ScopeVersionScoped, Versions: []VersionID{record.Version.VersionID}}
+		out.UncheckedWorking = scan.Unchecked
+	}
+	return out, nil
 }
 func stageWorkingObject(ctx context.Context, tx CommitTransaction, path string, ref ContentObjectRef, l Limits) error {
 	r, err := tx.Open(ctx, path)
@@ -284,40 +354,9 @@ func stageWorkingObject(ctx context.Context, tx CommitTransaction, path string, 
 	writeCloseErr := w.Close()
 	return errors.Join(copyErr, readCloseErr, writeCloseErr)
 }
-func prepareCommit(ctx context.Context, h History, scan WorkingScan, r CommitRequest, l Limits, support CapabilitySupport) (CommittedVersion, map[UUID]string, error) {
-	old := map[UUID]Entry{}
-	nonEntries := map[UUID]bool{UUID(h.Root.Package.PackageID): true}
-	for _, v := range h.Versions {
-		nonEntries[UUID(v.Version.VersionID)] = true
-		for _, e := range v.Manifest.Entries {
-			old[e.ID()] = e
-		}
-	}
-	for _, id := range r.ReservedIDs {
-		if err := id.Validate(); err != nil {
-			return CommittedVersion{}, nil, err
-		}
-		if _, entry := old[id]; !entry {
-			nonEntries[id] = true
-		}
-	}
-	ids := append(h.KnownIDs(), r.ReservedIDs...)
-	// Existing envelope/delivery IDs are already explicit in control paths.
-	for _, entry := range h.Root.Entries {
-		if !strings.HasPrefix(entry.Path, ".packtell/verification/") && !strings.HasPrefix(entry.Path, ".packtell/evidence/") {
-			continue
-		}
-		for _, part := range strings.Split(entry.Path, "/") {
-			part = strings.TrimSuffix(part, ".json")
-			if validUUID(part) {
-				id := UUID(part)
-				ids = append(ids, id)
-				if _, entryID := old[id]; !entryID {
-					nonEntries[id] = true
-				}
-			}
-		}
-	}
+func prepareCommit(ctx context.Context, base commitBase, scan WorkingScan, r CommitRequest, l Limits, support CapabilitySupport, entropy io.Reader) (CommittedVersion, map[UUID]string, error) {
+	old, nonEntries := base.old, base.nonEntries
+	ids := append([]UUID{}, base.ids...)
 	for _, e := range scan.Entries {
 		if e.ID != "" {
 			if nonEntries[e.ID] {
@@ -329,7 +368,7 @@ func prepareCommit(ctx context.Context, h History, scan WorkingScan, r CommitReq
 			ids = append(ids, e.ID)
 		}
 	}
-	gen, err := NewIDGenerator(nil, ids)
+	gen, err := NewIDGenerator(entropy, ids)
 	if err != nil {
 		return CommittedVersion{}, nil, err
 	}
@@ -353,21 +392,20 @@ func prepareCommit(ctx context.Context, h History, scan WorkingScan, r CommitReq
 	}
 	var parent *VersionID
 	parentOrdinal := int64(0)
-	if len(h.Versions) > 0 {
-		last := h.Versions[len(h.Versions)-1].Version
-		p := last.VersionID
+	if base.root.HeadVersion != nil {
+		p := base.root.HeadVersion.VersionID
 		parent = &p
-		parentOrdinal = last.Ordinal
+		parentOrdinal = base.root.HeadVersion.Ordinal
 	}
 	ordinal, err := NextOrdinal(parentOrdinal)
 	if err != nil {
 		return CommittedVersion{}, nil, err
 	}
-	f := h.Root.Format
-	version := Version{Schema: "orbifabric.package.version.v2", PackageID: h.Root.Package.PackageID, VersionID: VersionID(id), ParentVersionID: parent, Ordinal: ordinal, CreatedAt: created, Protocol: f.Protocol, ProtocolVersion: f.ProtocolVersion, TreeProfile: f.TreeProfile, Profiles: f.Profiles, RequiredCapabilities: f.RequiredCapabilities, OptionalCapabilities: f.OptionalCapabilities, SealedMetadata: r.SealedMetadata, Label: r.Label, Extra: r.VersionExtra}
-	manifest := Manifest{Schema: "orbifabric.package.manifest.v2", PackageID: h.Root.Package.PackageID, VersionID: VersionID(id), Entries: []Entry{}, Extra: map[string]any{}}
-	if h.Root.HeadManifest != nil {
-		for key, value := range h.Root.HeadManifest.Extra {
+	f := base.root.Format
+	version := Version{Schema: "orbifabric.package.version.v2", PackageID: base.root.Package.PackageID, VersionID: VersionID(id), ParentVersionID: parent, Ordinal: ordinal, CreatedAt: created, Protocol: f.Protocol, ProtocolVersion: f.ProtocolVersion, TreeProfile: f.TreeProfile, Profiles: f.Profiles, RequiredCapabilities: f.RequiredCapabilities, OptionalCapabilities: f.OptionalCapabilities, SealedMetadata: r.SealedMetadata, Label: r.Label, Extra: r.VersionExtra}
+	manifest := Manifest{Schema: "orbifabric.package.manifest.v2", PackageID: base.root.Package.PackageID, VersionID: VersionID(id), Entries: []Entry{}, Extra: map[string]any{}}
+	if base.root.HeadManifest != nil {
+		for key, value := range base.root.HeadManifest.Extra {
 			manifest.Extra[key] = value
 		}
 	}
@@ -406,13 +444,7 @@ func prepareCommit(ctx context.Context, h History, scan WorkingScan, r CommitReq
 	if err = manifest.Validate(ctx, l); err != nil {
 		return CommittedVersion{}, nil, err
 	}
-	inventory, _ := NewIdentityInventory(h.Root.Package.PackageID)
-	for _, v := range h.Versions {
-		if err = inventory.Observe(ctx, v.Manifest, l); err != nil {
-			return CommittedVersion{}, nil, err
-		}
-	}
-	if err = inventory.Observe(ctx, manifest, l); err != nil {
+	if err = base.inventory.Observe(ctx, manifest, l); err != nil {
 		return CommittedVersion{}, nil, err
 	}
 	b, err := json.Marshal(version)
@@ -429,6 +461,9 @@ func prepareCommit(ctx context.Context, h History, scan WorkingScan, r CommitReq
 	}
 	manifest, err = ReadManifest(ctx, bytes.NewReader(b), l)
 	if err != nil {
+		return CommittedVersion{}, nil, err
+	}
+	if err = validateWrittenSealedContext(ctx, version, manifest, l); err != nil {
 		return CommittedVersion{}, nil, err
 	}
 	return CommittedVersion{version, manifest}, paths, nil
