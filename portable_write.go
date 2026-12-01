@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -172,6 +173,28 @@ func eventValue(e Event) map[string]any {
 	}
 	return map[string]any{"schema": e.Schema, "event_id": string(e.EventID), "package_id": string(e.PackageID), "type": e.Type, "schema_version": e.SchemaVersion, "occurred_at": e.OccurredAt, "actor": actor, "subject": targetValue(e.Subject), "data": e.Data}
 }
+
+// PortableMemoryPaths returns the five portable memory document paths in their
+// fixed order: metadata/package.json, metadata/notes.json, metadata/tags.json,
+// metadata/provenance.json and history/events.ndjson under .packtell/.
+func PortableMemoryPaths() []string { return slices.Clone(portablePaths) }
+
+// EncodePortableMemory is the SDK's deterministic encoder for the five portable
+// memory documents, keyed by PortableMemoryPaths. It returns exactly the bytes
+// PlanPortableMemoryUpdate proposes for the same value, after checking each
+// document against its closed schema. It does not check references to committed
+// history, append-only rules or Host fact-selection policy, and writes nothing.
+func EncodePortableMemory(ctx context.Context, m PortableMemory, l Limits) (map[string][]byte, error) {
+	documents, err := encodeMemory(ctx, m, l)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = memoryFromDocuments(ctx, documents, l); err != nil {
+		return nil, err
+	}
+	return documents, nil
+}
+
 func encodeMemory(ctx context.Context, m PortableMemory, l Limits) (map[string][]byte, error) {
 	if err := l.Validate(); err != nil {
 		return nil, err
