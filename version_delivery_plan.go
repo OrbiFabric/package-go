@@ -36,6 +36,11 @@ type VersionDeliveryRequest struct {
 	Entropy io.Reader
 	// ReservedIDs are further identities new IDs must not reuse.
 	ReservedIDs []UUID
+	// HostCommitted is the Host's witness, from its own committed-Version
+	// record, that VersionID is on its Package's HEAD chain. It is consulted
+	// only when the observation omits .packtell/HEAD; with HEAD present the
+	// SDK proves membership itself and ignores this field.
+	HostCommitted bool
 }
 
 type VersionDeliveryAttachmentFacts struct {
@@ -219,15 +224,20 @@ func (v *verifiedObjectReader) Close() error { return v.r.Close() }
 
 // PlanVersionDelivery plans a single-version representation of one
 // committed Version (PKG-VDELIV-080). source is a Host observation in Package
-// layout scoped to that Version: .packtell/package.json,
+// layout containing .packtell/package.json,
 // .packtell/versions/<id>/{version,manifest}.json, the committed objects its
 // manifest references and any selected .packtell/verification/versions/<id>/
-// envelopes. Nothing else is read; format.json, HEAD, other Versions,
-// portable memory, history and evidence are never opened or copied. The Host
-// vouches that the Version is committed in its Package; the SDK verifies the
-// documents, the subject, the sealed context, every referenced object and
-// every selected VersionSignature, and copies documents with their original
-// bytes. The plan writes nothing and makes no signature.
+// envelopes. The target must be committed (PKG-VDELIV-001/080): when the
+// observation carries .packtell/HEAD, the SDK reads the Root and every
+// Version document (never another Version's objects, memory, history or
+// evidence) and refuses a Version that is not on the HEAD chain; a scoped
+// observation without HEAD is accepted only with request.HostCommitted. The
+// SDK verifies the documents, the subject, the sealed context, every
+// referenced object and every selected VersionSignature, and copies documents
+// with their original bytes. Only the target's documents, objects and
+// selected envelopes enter the plan. Every listed path is preflighted, so a
+// scoped observation avoids failures from unrelated Working Tree paths. The
+// plan writes nothing and makes no signature.
 func PlanVersionDelivery(ctx context.Context, source SnapshotSource, request VersionDeliveryRequest, l Limits, support CapabilitySupport) (out VersionDeliveryPlan, err error) {
 	if err = l.Validate(); err != nil {
 		return out, err
@@ -273,6 +283,9 @@ func PlanVersionDelivery(ctx context.Context, source SnapshotSource, request Ver
 	nodes := map[string]TreeEntry{}
 	for _, e := range listed {
 		nodes[e.Path] = e
+	}
+	if err = checkDeliveryTargetCommitted(ctx, snapshot, nodes, request, l, support); err != nil {
+		return out, err
 	}
 	p := &deliveryPlan{source: source, l: l, support: support, documents: map[string][]byte{}, objects: map[string]ContentObjectRef{}}
 	dir := ".packtell/versions/" + string(request.VersionID)
@@ -415,6 +428,34 @@ func PlanVersionDelivery(ctx context.Context, source SnapshotSource, request Ver
 		return out, err
 	}
 	return VersionDeliveryPlan{p}, nil
+}
+
+// checkDeliveryTargetCommitted refuses an uncommitted target, such as a
+// complete Version directory left by an interrupted commit or a detached one.
+func checkDeliveryTargetCommitted(ctx context.Context, source TreeReader, nodes map[string]TreeEntry, request VersionDeliveryRequest, l Limits, support CapabilitySupport) error {
+	if e, ok := nodes[".packtell/HEAD"]; !ok || e.Kind != "file" {
+		if !request.HostCommitted {
+			return schemaError("observation omits HEAD and the Host did not vouch that the Version is committed")
+		}
+		return nil
+	}
+	root, err := readRoot(ctx, source, l, support)
+	if err == nil && root.delivery {
+		err = ErrVersionDeliveryInput
+	}
+	if err != nil {
+		return err
+	}
+	h, err := readHistory(ctx, source, root, l, support)
+	if err != nil {
+		return err
+	}
+	for _, v := range h.Versions {
+		if v.Version.VersionID == request.VersionID {
+			return nil
+		}
+	}
+	return protocolError(ReasonMissingParent, "requested Version is not on the committed HEAD chain")
 }
 
 func verifyCommittedObject(ctx context.Context, source TreeReader, nodes map[string]TreeEntry, ref ContentObjectRef, l Limits) error {

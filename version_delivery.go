@@ -413,3 +413,50 @@ func ReadRepresentationSignature(ctx context.Context, r io.Reader, l Limits) (Re
 	}
 	return parseRepresentationSignature(v)
 }
+
+// TrustPin authorizes one public-key fingerprint for exactly one
+// TrustRequest.Purpose. Use VersionSignatureTrustPin or
+// RepresentationTrustPin so a pin cannot silently cover the other kind.
+type TrustPin struct {
+	Purpose     string
+	Fingerprint ContentID
+}
+
+// VersionSignatureTrustPin trusts a key for VersionSignatures only.
+func VersionSignatureTrustPin(fingerprint ContentID) TrustPin {
+	return TrustPin{VersionSignatureDomain, fingerprint}
+}
+
+// RepresentationTrustPin trusts a key for representation signatures only.
+// A VersionSignature pin, even for the same key, never makes a
+// representation trusted (PKG-VDELIV-061).
+func RepresentationTrustPin(fingerprint ContentID) TrustPin {
+	return TrustPin{VersionDeliverySignatureDomain, fingerprint}
+}
+
+type pinnedTrust []TrustPin
+
+// PinnedTrust is a TrustPolicy that matches the requested purpose and the
+// fingerprint of the requested public key together; any other purpose is
+// untrusted. Hosts with their own TrustPolicy must likewise key every rule
+// on TrustRequest.Purpose, or VersionSignature trust leaks into
+// representation trust.
+func PinnedTrust(pins ...TrustPin) (TrustPolicy, error) {
+	for _, p := range pins {
+		if p.Purpose == "" {
+			return nil, schemaError("trust pin without purpose")
+		}
+		if err := p.Fingerprint.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	return pinnedTrust(slices.Clone(pins)), nil
+}
+
+func (p pinnedTrust) Trusted(ctx context.Context, r TrustRequest) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	fingerprint := ContentIDForBytes(r.PublicKey)
+	return slices.Contains(p, TrustPin{r.Purpose, fingerprint}), nil
+}

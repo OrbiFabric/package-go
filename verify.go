@@ -193,7 +193,7 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 	if deliveryReader && root.formatAccepted && !root.delivery {
 		out.Result.Representation = RepresentationCompletePackage
 	}
-	if err == errObjectStoreAbsent {
+	if err == errObjectStoreAbsent && root.rootComplete {
 		// PKG-VDELIV-013: a stripped tree is evaluated truthfully; an absent
 		// object store stays a topology error, and a broken lineage is
 		// reported as well instead of being hidden behind it.

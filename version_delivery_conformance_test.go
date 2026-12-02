@@ -106,13 +106,6 @@ func vdSource(t *testing.T, id string) pkg.SnapshotSource {
 	return vdTree(t, id)
 }
 
-// pinnedTrust authorizes exactly the listed fingerprints for their purpose.
-func pinnedTrust(pins map[string][]string) pkg.TrustPolicy {
-	return trustFunc(func(_ context.Context, r pkg.TrustRequest) (bool, error) {
-		return slices.Contains(pins[r.Purpose], string(pkg.ContentIDForBytes(r.PublicKey))), nil
-	})
-}
-
 // compareExact requires every expected dimension to be equal, including
 // NOT_CHECKED, and the expected reason codes (exactly, for SINGLE_VERSION).
 func compareExact(t *testing.T, got pkg.Result, expected json.RawMessage) {
@@ -189,17 +182,28 @@ func TestVersionDeliveryVerifierConformance(t *testing.T) {
 		}
 		ran++
 		ok := t.Run(row.ID, func(t *testing.T) {
-			pins := map[string][]string{}
+			pins := []pkg.TrustPin{}
 			for _, p := range row.TrustPins {
-				purpose := map[string]string{"version_signature": pkg.VersionSignatureDomain, "representation_signature": pkg.VersionDeliverySignatureDomain}[p.Purpose]
-				if purpose == "" {
+				switch p.Purpose {
+				case "version_signature":
+					pins = append(pins, pkg.VersionSignatureTrustPin(pkg.ContentID(p.Fingerprint)))
+				case "representation_signature":
+					pins = append(pins, pkg.RepresentationTrustPin(pkg.ContentID(p.Fingerprint)))
+				default:
 					t.Fatal("unknown trust pin purpose", p.Purpose)
 				}
-				pins[purpose] = append(pins[purpose], p.Fingerprint)
+			}
+			trust, err := pkg.PinnedTrust(pins...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := fs.ReadFile(conformance.VersionDeliveryAssets(), "fixtures/"+row.ID+".json")
+			if err != nil || string(pkg.ContentIDForBytes(b)) != row.SHA256 {
+				t.Fatal("fixture bytes differ from the manifest row", err)
 			}
 			source := vdSource(t, row.ID)
-			got, err := pkg.Verify(context.Background(), source, conformancePolicy(), pkg.VerificationOptions{Support: pkg.VersionDeliverySupport(), Trust: pinnedTrust(pins)})
-			b, _ := json.Marshal(got.Result)
+			got, err := pkg.Verify(context.Background(), source, conformancePolicy(), pkg.VerificationOptions{Support: pkg.VersionDeliverySupport(), Trust: trust})
+			b, _ = json.Marshal(got.Result)
 			t.Logf("authority=%s actual=%s error=%v", conformance.VersionDeliverySpecCommit, b, err)
 			f := readVDFixture(t, row.ID)
 			compareExact(t, got.Result, f.Expected)

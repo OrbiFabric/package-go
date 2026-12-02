@@ -21,7 +21,7 @@ With the capability, recognition follows PKG-VDELIV-010..013 before the generic 
 - Everything stripped: the tree is a normal Package and is evaluated under the base rules (`representation=COMPLETE_PACKAGE`).
 - A declared representation is never interpreted by file layout alone, and full-history operations (`ReadRoot`, `ReadHistory`, `Scan`, `Commit`, `PlanExport`/`PlanImport`, …) reject it with `ErrVersionDeliveryInput`.
 
-One base-reader refinement comes from the same spec revision: a tree whose only Core topology defect is an absent `objects/` directory is still `INVALID_SCHEMA`, but `Verify` now also reports the lineage reason it would otherwise hide (for example `MISSING_PARENT` in `vd-stripped-to-core-v3`, PKG-VDELIV-013). No dimension of the base suite changes (`TestDeliveryCapableVerifierKeepsBaseResults`).
+One base-reader refinement comes from the same spec revision: a Root without `objects/` still fails with the base `INVALID_SCHEMA` error ("missing Core control directory") from every Root reader, including when other Root defects (bad HEAD, absent HEAD Version, bad `package.json`) are also present. Only when every other Root check passed does `Verify` additionally report the lineage reason it would otherwise hide (for example `MISSING_PARENT` in `vd-stripped-to-core-v3`, PKG-VDELIV-013). No dimension or reason of the base suite changes (`TestDeliveryCapableVerifierKeepsBaseResults`, `TestAbsentObjectStoreKeepsBaseReason`).
 
 ## Writing: plan, sign, codec
 
@@ -34,13 +34,14 @@ type VersionDeliveryRequest struct {
     At                time.Time                       // created_at and UUIDv7 time
     Entropy           io.Reader                       // nil = crypto/rand
     ReservedIDs       []UUID
+    HostCommitted     bool                            // witness, only when the observation has no HEAD
 }
 func SignVersionDelivery(ctx, plan VersionDeliveryPlan, signer Signer, req SignVersionDeliveryRequest) (VersionDeliveryPlan, RepresentationSignature, error)
 func (VersionDeliveryPlan) Descriptor() / RepresentationDigest() / Attachment() /
      RepresentationSignatures() / Entries() / Documents() / Source() SnapshotSource
 ```
 
-`source` is a Host observation in Package layout scoped to the target Version. The planner reads only `.packtell/package.json`, `.packtell/versions/<id>/{version,manifest}.json`, the committed objects that manifest references and the selected `.packtell/verification/versions/<id>/<signature_id>.json` envelopes. It never opens `format.json`, `HEAD`, other Versions, `metadata/`, `history/` or `evidence/`. It checks the documents and their identities, derives the VersionSubject, rejects an `INVALID` sealed context (`INVALID_METADATA`), hashes every referenced object (`MISSING_OBJECT`, `OBJECT_HASH_MISMATCH`) and verifies every selected VersionSignature (`BAD_SIGNATURE`; unselected ones are not copied, none is fabricated). The Host vouches that the Version is committed in its Package (for example through its Version record or a prior `Verify`); the planner makes no lineage claim. A Dirty Working Tree is irrelevant because only committed documents and objects are used.
+`source` is a Host observation in Package layout. The target must be committed (PKG-VDELIV-001/080). When the observation carries `.packtell/HEAD` (for example a full Package Root), the planner reads the Root and every Version document, never another Version's objects, and refuses a Version that is not on the HEAD chain: a detached or interrupted-commit Version directory fails (`NON_LINEAR_HISTORY`/`MISSING_PARENT`), and a representation is rejected with `ErrVersionDeliveryInput`. A scoped observation without `HEAD` is accepted only with `HostCommitted`, the Host's witness from its own committed-Version record; a Host must never set it from a directory listing. Content is taken only from `.packtell/package.json`, `.packtell/versions/<id>/{version,manifest}.json`, the committed objects that manifest references and the selected `.packtell/verification/versions/<id>/<signature_id>.json` envelopes; `metadata/`, `history/` and `evidence/` are never opened. Every listed path is preflighted, so a scoped observation avoids failures caused by unrelated Working Tree paths. It checks the documents and their identities, derives the VersionSubject, rejects an `INVALID` sealed context (`INVALID_METADATA`), hashes every referenced object (`MISSING_OBJECT`, `OBJECT_HASH_MISMATCH`) and verifies every selected VersionSignature (`BAD_SIGNATURE`; unselected ones are not copied, none is fabricated). A Dirty Working Tree is irrelevant because only committed documents and objects are used.
 
 The plan holds the exact tree of PKG-VDELIV-020: root payload equal to the manifest (including empty folders), `.packtell/{format.json, package.json, HEAD, versions/<id>/{version.json,manifest.json}}`, optional `verification/versions/<id>/*.json`, and `extensions/orbifabric.package.version-delivery/{representation.json, attachment.json?, signatures/}`. `package.json`, `version.json`, `manifest.json` and VersionSignatures keep their original bytes. `format.json` has `profiles=[version-delivery.v1]`, every capability required by the Version plus content-sha256, linear-history and the delivery capability, the Version's optional capabilities (plus version-signature when signatures are included) and the namespace declaration. A new UUIDv7 `representation_id` (and `attachment_id`) is allocated per plan. Before returning, the plan's control tree is read back through the chapter 12 reader up to descriptor binding.
 
@@ -69,6 +70,10 @@ New `Result` dimensions: `representation`, `version_payload`, `representation_si
 
 An exact delivery is accepted only when `ExactDelivery()`; a formal (signed) delivery additionally needs `FormalDelivery()`. An artifact with `representation_signature=ABSENT` is an unsigned copy.
 
+### Trust purposes
+
+The separation of `identity` and `representation_identity` holds only if the Host's `TrustPolicy` binds every rule to `TrustRequest.Purpose`: `orbifabric.package.version-signature.v2` for VersionSignatures and `orbifabric.package.version-delivery-signature.v1` (`VersionDeliverySignatureDomain`) for representation signatures. A policy keyed on the fingerprint alone would let a trusted VersionSignature key make a representation trusted, which PKG-VDELIV-061 forbids. `PinnedTrust(VersionSignatureTrustPin(fp), RepresentationTrustPin(fp2), …)` is a ready policy that matches purpose and fingerprint together and trusts nothing for any other purpose; Hosts with their own policy need a test equivalent to `vd-same-key-version-pinned` (`TestPinnedTrustIsPurposeBound`).
+
 ## Save as my Package (single-version source)
 
 `PlanMaterializeVersion` (and `MaterializeVersionPayload`) accept a single-version representation when the support names the capability. The representation must verify as an exact delivery with no invalid signature (`OBJECT_HASH_MISMATCH`, `MISSING_OBJECT`, `VERSION_PAYLOAD_MISMATCH`, `BAD_SIGNATURE`, `REPRESENTATION_BINDING_MISMATCH` otherwise), and the requested Version must be its target. No full history is required or claimed: `MaterializationPlan.Source` is `SINGLE_VERSION`, and every `MaterializationEntry.SourcePath` is the verified payload path (committed object paths for full-history sources, whose `Source` is `COMPLETE_PACKAGE`). The plan's `PackageID`/`VersionID` are the sender's; a Host saving the tree as its own Package allocates new identities and must not fabricate ancestors (PKG-VDELIV-002).
@@ -81,6 +86,10 @@ The Version Delivery assets are a separate verbatim snapshot at `d6210ea` in `in
 - `TestVersionDeliveryCapabilityFallback`: `CompleteSupport()` on the same fixtures. Every fixture whose `format.json` requires the capability matches the manifest's `capability_fallback` result exactly; legacy-level fixtures keep their base expectations. `vd-zip-duplicate` is rejected as `UNSAFE_ARCHIVE` (recognition `UNSUPPORTED`) because unsafe archives precede capability evaluation (PKG-CONTRACT-021/PKG-VDELIV-072).
 - Writer tests reproduce `vd-single-version-v3` and `vd-single-version-v1` byte for byte except the newly allocated `representation_id` and representation signature, check the golden representation digest/signing input, round-trip Directory and ZIP output and reject tampered sources.
 
+## API compatibility
+
+New fields in `Result`, `Verification`, `MaterializationEntry` (`SourcePath`) and `MaterializationPlan` (`Source`), and the new `VersionDeliveryRequest.HostCommitted`, break unkeyed composite literals in downstream code; use keyed literals.
+
 ## Not covered
 
-Lineage of the target inside the source Package (Host responsibility when planning); privacy of attachment text (Host responsibility, PKG-VDELIV-040); ZIP artifact read-back before publication (Host step); importing a representation as a new Package beyond materialization planning; Linux-native Directory/ZIP Host runs and the seven-level Linux matrix for this module revision.
+Lineage of a scoped observation without HEAD (the Host's `HostCommitted` witness); privacy of attachment text (Host responsibility, PKG-VDELIV-040); ZIP artifact read-back before publication (Host step); importing a representation as a new Package beyond materialization planning; Linux-native Directory/ZIP Host runs and the seven-level Linux matrix for this module revision.

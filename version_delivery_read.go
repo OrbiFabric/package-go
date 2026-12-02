@@ -469,6 +469,9 @@ func verifyDeliveryAttestations(ctx context.Context, source TreeReader, r delive
 	for _, e := range d.Manifest.Entries {
 		used[e.ID()] = true
 	}
+	if d.Attachment != nil {
+		used[d.Attachment.AttachmentID] = true
+	}
 	items := []SignatureItem{}
 	if len(r.versionSigs) != 0 && !containsText(support.Capabilities, CapabilityVersionSignature) {
 		// Optional semantics this Verifier does not implement stay unread.

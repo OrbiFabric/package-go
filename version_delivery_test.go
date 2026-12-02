@@ -77,6 +77,7 @@ func planDelivery(t *testing.T, source pkg.SnapshotSource, request pkg.VersionDe
 	if request.Entropy == nil {
 		request.Entropy = vdEntropy()
 	}
+	request.HostCommitted = true // ignored when the observation carries HEAD
 	plan, err := pkg.PlanVersionDelivery(context.Background(), source, request, conformancePolicy(), pkg.CompleteSupport())
 	if err != nil {
 		t.Fatal(err)
@@ -333,7 +334,7 @@ func TestPlanVersionDeliveryRejectsUnverifiedInput(t *testing.T) {
 			if c.edit != nil {
 				s = c.edit(s)
 			}
-			c.request.At, c.request.Entropy = vdCreatedAt, vdEntropy()
+			c.request.At, c.request.Entropy, c.request.HostCommitted = vdCreatedAt, vdEntropy(), true
 			plan, err := pkg.PlanVersionDelivery(ctx, s, c.request, l, pkg.CompleteSupport())
 			requireCode(t, err, c.code)
 			if len(plan.Entries()) != 0 || s.closes != 1 {
@@ -365,8 +366,8 @@ func TestPlanVersionDeliveryFromCompletePackage(t *testing.T) {
 	source := vdTree(t, "vd-complete-one-version")
 	plan := signDelivery(t, planDelivery(t, source, pkg.VersionDeliveryRequest{VersionID: vdV1}))
 	for _, p := range source.opens {
-		if strings.HasPrefix(p, ".packtell/metadata/") || strings.HasPrefix(p, ".packtell/history/") || p == ".packtell/format.json" {
-			t.Fatal("planning opened a non-Version document", p)
+		if strings.HasPrefix(p, ".packtell/metadata/") || strings.HasPrefix(p, ".packtell/history/") || strings.HasPrefix(p, ".packtell/evidence/") {
+			t.Fatal("planning opened portable memory, history or evidence", p)
 		}
 	}
 	_, data := readPlanTree(t, plan)
@@ -597,6 +598,104 @@ func TestVersionDeliveryTreeAndDeclarationNegatives(t *testing.T) {
 	s.addFile("docs/.packtell/format.json", []byte("{}"))
 	got, err := pkg.VerifyVersionDelivery(context.Background(), s, conformancePolicy(), pkg.VerificationOptions{})
 	if err != nil || got.Result.Structure != pkg.StructureValid || got.Result.VersionPayload != pkg.PayloadMismatch || !slices.Contains(got.Delivery.Payload.Extra, "docs/.packtell/format.json") {
+		t.Fatalf("%+v %v", got.Result, err)
+	}
+}
+
+// PKG-VDELIV-001/080: only a committed Version (on the HEAD chain) is
+// delivered; a detached Version directory is never planned.
+func TestPlanVersionDeliveryRequiresCommittedTarget(t *testing.T) {
+	ctx := context.Background()
+	l := conformancePolicy()
+	detached := treeFixture(t, "detached-version")
+	request := pkg.VersionDeliveryRequest{VersionID: "019a0000-0000-7000-8000-000000000005", At: vdCreatedAt, Entropy: vdEntropy(), HostCommitted: true}
+	plan, err := pkg.PlanVersionDelivery(ctx, detached, request, l, pkg.CompleteSupport())
+	requireCode(t, err, pkg.ReasonNonLinearHistory)
+	if len(plan.Entries()) != 0 || detached.closes != 1 {
+		t.Fatal("detached Version was planned", detached.closes)
+	}
+	for _, p := range detached.opens {
+		if strings.HasPrefix(p, ".packtell/objects/") {
+			t.Fatal("lineage check read an object", p)
+		}
+	}
+	// A HEAD-bearing observation whose history is valid but lacks the target.
+	request.VersionID = vdV3
+	_, err = pkg.PlanVersionDelivery(ctx, vdTree(t, "vd-complete-one-version"), request, l, pkg.CompleteSupport())
+	requireCode(t, err, pkg.ReasonMissingParent)
+	// A scoped observation without HEAD needs the Host's commitment witness.
+	request.HostCommitted = false
+	_, err = pkg.PlanVersionDelivery(ctx, scopedVersionSource(t, "vd-single-version-v3"), request, l, pkg.CompleteSupport())
+	requireCode(t, err, pkg.ReasonInvalidSchema)
+	// A representation is never a planning source.
+	request.HostCommitted = true
+	if _, err = pkg.PlanVersionDelivery(ctx, vdTree(t, "vd-single-version-v3"), request, l, pkg.CompleteSupport()); !errors.Is(err, pkg.ErrVersionDeliveryInput) {
+		t.Fatal(err)
+	}
+	// An earlier committed Version of a full history is plannable.
+	history := treeFixture(t, "complete-history")
+	h, err := pkg.ReadHistory(ctx, history, l, pkg.CompleteSupport())
+	if err != nil || len(h.Versions) < 2 {
+		t.Fatal(err)
+	}
+	request.VersionID = h.Versions[0].Version.VersionID
+	if _, err = pkg.PlanVersionDelivery(ctx, treeFixture(t, "complete-history"), request, l, pkg.CompleteSupport()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Without objects/, every base Root defect keeps reporting INVALID_SCHEMA
+// exactly as before; lineage is added only for an otherwise complete Root.
+func TestAbsentObjectStoreKeepsBaseReason(t *testing.T) {
+	for name, edit := range map[string]func(*memorySource){
+		"no objects":          func(*memorySource) {},
+		"malformed HEAD":      func(s *memorySource) { s.setFile(".packtell/HEAD", []byte("bad\n")) },
+		"absent HEAD Version": func(s *memorySource) { s.setFile(".packtell/HEAD", []byte("019a0000-0000-7000-8000-0000000000ff\n")) },
+		"bad package.json":    func(s *memorySource) { s.setFile(".packtell/package.json", []byte(`{"schema":"x"}`)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := treeFixture(t, "minimal-valid")
+			for _, e := range slices.Clone(s.entries) {
+				if strings.HasPrefix(e.Path, ".packtell/objects") {
+					s.remove(strings.TrimSuffix(e.Path, "/"))
+				}
+			}
+			edit(s)
+			for _, support := range []pkg.CapabilitySupport{pkg.CompleteSupport(), pkg.VersionDeliverySupport()} {
+				got, err := pkg.Verify(context.Background(), s, conformancePolicy(), pkg.VerificationOptions{Support: support})
+				requireCode(t, err, pkg.ReasonInvalidSchema)
+				if got.Result.Structure != pkg.StructureInvalid || !slices.Equal(got.Result.ReasonCodes, []pkg.ReasonCode{pkg.ReasonInvalidSchema}) {
+					t.Fatalf("%+v", got.Result)
+				}
+				if _, err = pkg.ReadHistory(context.Background(), s, conformancePolicy(), support); err == nil || err.Error() != "INVALID_SCHEMA: missing Core control directory" {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestPinnedTrustIsPurposeBound(t *testing.T) {
+	ctx := context.Background()
+	key := vectorPrivate(t).Public().(ed25519.PublicKey)
+	fingerprint := pkg.ContentIDForBytes(key)
+	if _, err := pkg.PinnedTrust(pkg.TrustPin{Fingerprint: fingerprint}); err == nil {
+		t.Fatal("pin without purpose accepted")
+	}
+	if _, err := pkg.PinnedTrust(pkg.VersionSignatureTrustPin("sha256:bad")); err == nil {
+		t.Fatal("malformed fingerprint accepted")
+	}
+	trust, err := pkg.PinnedTrust(pkg.VersionSignatureTrustPin(fingerprint))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for purpose, want := range map[string]bool{pkg.VersionSignatureDomain: true, pkg.VersionDeliverySignatureDomain: false, "": false} {
+		if got, err := trust.Trusted(ctx, pkg.TrustRequest{Purpose: purpose, PublicKey: key}); err != nil || got != want {
+			t.Fatal(purpose, got, err)
+		}
+	}
+	got, err := pkg.VerifyVersionDelivery(ctx, vdTree(t, "vd-same-key-version-pinned"), conformancePolicy(), pkg.VerificationOptions{Trust: trust})
+	if err != nil || got.Result.Identity != pkg.IdentityTrusted || got.Result.RepresentationIdentity != pkg.IdentityUntrusted {
 		t.Fatalf("%+v %v", got.Result, err)
 	}
 }
