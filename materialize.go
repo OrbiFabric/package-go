@@ -15,11 +15,22 @@ type MaterializationEntry struct {
 	ID        UUID
 	ContentID ContentID
 	Size      int64
+	// SourcePath is where the verified bytes are read: the committed object
+	// path of a full-history Package, or the root payload path of a
+	// single-version representation. Empty for directories.
+	SourcePath string
 }
+
+// MaterializationPlan is the logical tree of one committed Version. PackageID
+// and VersionID are the source's identities; a Host saving the tree as its
+// own new Package allocates new identities and fabricates no ancestors.
 type MaterializationPlan struct {
 	PackageID PackageID
 	VersionID VersionID
 	Entries   []MaterializationEntry
+	// Source is SINGLE_VERSION for a verified single-version representation
+	// (no full-history claim, PKG-VDELIV-002) and COMPLETE_PACKAGE otherwise.
+	Source RepresentationState
 }
 
 // PayloadWriter receives only preflighted relative paths in caller-isolated
@@ -32,8 +43,34 @@ type PayloadWriter interface {
 	Create(ctx context.Context, relativePath string) (io.WriteCloser, error)
 }
 
+// PlanMaterializeVersion plans one committed Version's tree. With support
+// naming CapabilityVersionDelivery it also accepts a single-version
+// representation (the "save as my Package" source): the representation must
+// verify as an exact delivery with no invalid signature, id must be its
+// target, and no full history is required or claimed.
 func PlanMaterializeVersion(ctx context.Context, source TreeReader, id VersionID, l Limits, support CapabilitySupport) (MaterializationPlan, error) {
-	h, err := ReadHistory(ctx, source, l, support)
+	root, err := readRoot(ctx, source, l, support)
+	if err == nil && root.delivery {
+		h, err := validateDeliveryTree(ctx, source, root, l, support)
+		if err != nil {
+			return MaterializationPlan{}, err
+		}
+		plan, err := planMaterialize(ctx, h, id, l)
+		if err != nil {
+			return MaterializationPlan{}, err
+		}
+		plan.Source = RepresentationSingleVersion
+		for i, e := range plan.Entries {
+			if e.Kind == "file" {
+				plan.Entries[i].SourcePath = e.Path
+			}
+		}
+		return plan, nil
+	}
+	if err != nil {
+		return MaterializationPlan{}, err
+	}
+	h, err := readHistory(ctx, source, root, l, support)
 	if err != nil {
 		return MaterializationPlan{}, err
 	}
@@ -49,7 +86,7 @@ func planMaterialize(ctx context.Context, h History, id VersionID, l Limits) (Ma
 			if err != nil {
 				return MaterializationPlan{}, err
 			}
-			plan := MaterializationPlan{PackageID: h.Root.Package.PackageID, VersionID: id, Entries: []MaterializationEntry{}}
+			plan := MaterializationPlan{PackageID: h.Root.Package.PackageID, VersionID: id, Entries: []MaterializationEntry{}, Source: RepresentationCompletePackage}
 			raw := []TreeEntry{}
 			for _, e := range record.Manifest.Entries {
 				kind := "file"
@@ -57,7 +94,13 @@ func planMaterialize(ctx context.Context, h History, id VersionID, l Limits) (Ma
 					kind = "directory"
 				}
 				path := paths[e.ID()]
-				plan.Entries = append(plan.Entries, MaterializationEntry{path, kind, e.ID(), e.ContentID, e.Size})
+				sourcePath := ""
+				if kind == "file" {
+					if sourcePath, err = (ContentObjectRef{e.ContentID, e.Size}).ObjectPath(); err != nil {
+						return MaterializationPlan{}, err
+					}
+				}
+				plan.Entries = append(plan.Entries, MaterializationEntry{path, kind, e.ID(), e.ContentID, e.Size, sourcePath})
 				raw = append(raw, TreeEntry{Path: path, Kind: kind, Size: e.Size})
 			}
 			if _, err = PreflightTree(ctx, raw, l); err != nil {
@@ -71,7 +114,8 @@ func planMaterialize(ctx context.Context, h History, id VersionID, l Limits) (Ma
 }
 
 // MaterializeVersionPayload reconstructs one committed logical tree offline,
-// including explicit empty folders, using only committed object paths. It does
+// including explicit empty folders, using only committed object paths (or the
+// verified root payload of a single-version representation). It does
 // not publish a Package container, move HEAD, fetch content, sign or modify DBs.
 func MaterializeVersionPayload(ctx context.Context, source TreeReader, id VersionID, pending PayloadWriter, l Limits, support CapabilitySupport) error {
 	if pending == nil {
@@ -91,12 +135,7 @@ func MaterializeVersionPayload(ctx context.Context, source TreeReader, id Versio
 			}
 			continue
 		}
-		ref := ContentObjectRef{entry.ContentID, entry.Size}
-		path, err := ref.ObjectPath()
-		if err != nil {
-			return err
-		}
-		r, err := source.Open(ctx, path)
+		r, err := source.Open(ctx, entry.SourcePath)
 		if err != nil {
 			if r != nil {
 				_ = r.Close()

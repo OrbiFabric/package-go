@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0
+package packagego_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io/fs"
+	"slices"
+	"testing"
+
+	pkg "github.com/orbifabric/package-go"
+	"github.com/orbifabric/package-go/conformance"
+)
+
+const vdLevel = "Version Delivery Verifier"
+
+type vdManifest struct {
+	Levels   []string `json:"levels"`
+	Fixtures []struct {
+		ID        string   `json:"id"`
+		Levels    []string `json:"levels"`
+		SHA256    string   `json:"sha256"`
+		TrustPins []struct {
+			Purpose     string `json:"purpose"`
+			Fingerprint string `json:"fingerprint"`
+		} `json:"trust_pins"`
+	} `json:"fixtures"`
+	CapabilityFallback []struct {
+		Capability string          `json:"capability"`
+		Expected   json.RawMessage `json:"expected"`
+	} `json:"capability_fallback"`
+}
+
+type vdFixtureFile struct {
+	Input struct {
+		Kind    string
+		Bytes   string `json:"bytes_base64"`
+		Entries []struct {
+			Path, Kind string
+			Bytes      string `json:"bytes_base64"`
+		}
+	}
+	Expected json.RawMessage
+}
+
+func readVDManifest(t *testing.T) vdManifest {
+	t.Helper()
+	if err := conformance.VerifyVersionDeliveryAssets(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := fs.ReadFile(conformance.VersionDeliveryAssets(), "conformance/manifest.v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m vdManifest
+	if err = json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func readVDFixture(t *testing.T, id string) vdFixtureFile {
+	t.Helper()
+	b, err := fs.ReadFile(conformance.VersionDeliveryAssets(), "fixtures/"+id+".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f vdFixtureFile
+	if err = json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// vdTree returns the fixture tree as an in-memory Host observation.
+func vdTree(t *testing.T, id string) *memorySource {
+	t.Helper()
+	f := readVDFixture(t, id)
+	s := &memorySource{data: map[string][]byte{}}
+	for _, e := range f.Input.Entries {
+		entry := pkg.TreeEntry{Path: e.Path, Kind: e.Kind}
+		if e.Kind == "file" {
+			b, err := base64.StdEncoding.DecodeString(e.Bytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry.Size = int64(len(b))
+			s.data[e.Path] = b
+		}
+		s.entries = append(s.entries, entry)
+	}
+	return s
+}
+
+func vdSource(t *testing.T, id string) pkg.SnapshotSource {
+	t.Helper()
+	f := readVDFixture(t, id)
+	if f.Input.Kind == "zip" {
+		b, err := base64.StdEncoding.DecodeString(f.Input.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return zipSource(t, b, conformancePolicy())
+	}
+	return vdTree(t, id)
+}
+
+// pinnedTrust authorizes exactly the listed fingerprints for their purpose.
+func pinnedTrust(pins map[string][]string) pkg.TrustPolicy {
+	return trustFunc(func(_ context.Context, r pkg.TrustRequest) (bool, error) {
+		return slices.Contains(pins[r.Purpose], string(pkg.ContentIDForBytes(r.PublicKey))), nil
+	})
+}
+
+// compareExact requires every expected dimension to be equal, including
+// NOT_CHECKED, and the expected reason codes (exactly, for SINGLE_VERSION).
+func compareExact(t *testing.T, got pkg.Result, expected json.RawMessage) {
+	t.Helper()
+	var want map[string]any
+	if err := json.Unmarshal(expected, &want); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(got)
+	var actual map[string]any
+	if err := json.Unmarshal(b, &actual); err != nil {
+		t.Fatal(err)
+	}
+	for k, w := range want {
+		if k == "reason_codes" {
+			var g, e []string
+			for _, c := range actual[k].([]any) {
+				g = append(g, c.(string))
+			}
+			for _, c := range w.([]any) {
+				e = append(e, c.(string))
+			}
+			slices.Sort(g)
+			slices.Sort(e)
+			// PKG-CONTRACT-021 requires at least the expected codes. Every
+			// single-version and fallback result must match the set exactly.
+			exact := want["representation"] == string(pkg.RepresentationSingleVersion) || want["recognition"] == string(pkg.Unsupported)
+			for _, code := range e {
+				if !slices.Contains(g, code) {
+					t.Errorf("reason_codes=%v missing %s", g, code)
+				}
+			}
+			if exact && !slices.Equal(g, e) {
+				t.Errorf("reason_codes=%v want exactly %v", g, e)
+			}
+			continue
+		}
+		if actual[k] != w {
+			t.Errorf("%s=%v want %v", k, actual[k], w)
+		}
+	}
+}
+
+func formatRequiresDelivery(t *testing.T, id string) bool {
+	t.Helper()
+	f := readVDFixture(t, id)
+	for _, e := range f.Input.Entries {
+		if e.Path == ".packtell/format.json" {
+			b, _ := base64.StdEncoding.DecodeString(e.Bytes)
+			var format struct {
+				Required []string `json:"required_capabilities"`
+			}
+			if err := json.Unmarshal(b, &format); err != nil {
+				t.Fatal(err)
+			}
+			return slices.Contains(format.Required, pkg.CapabilityVersionDelivery)
+		}
+	}
+	return f.Input.Kind == "zip" // both ZIP fixtures wrap a declared representation
+}
+
+// TestVersionDeliveryVerifierConformance runs every fixture of the Version
+// Delivery Verifier level of package-spec d6210ea with a delivery-capable
+// Verifier and requires the exact expected result.
+func TestVersionDeliveryVerifierConformance(t *testing.T) {
+	m := readVDManifest(t)
+	if !slices.Contains(m.Levels, vdLevel) || conformance.VersionDeliverySpecCommit != pkg.VersionDeliverySpecCommit {
+		t.Fatal("Version Delivery authority", m.Levels)
+	}
+	ran, passed := 0, 0
+	for _, row := range m.Fixtures {
+		if !slices.Contains(row.Levels, vdLevel) {
+			continue
+		}
+		ran++
+		ok := t.Run(row.ID, func(t *testing.T) {
+			pins := map[string][]string{}
+			for _, p := range row.TrustPins {
+				purpose := map[string]string{"version_signature": pkg.VersionSignatureDomain, "representation_signature": pkg.VersionDeliverySignatureDomain}[p.Purpose]
+				if purpose == "" {
+					t.Fatal("unknown trust pin purpose", p.Purpose)
+				}
+				pins[purpose] = append(pins[purpose], p.Fingerprint)
+			}
+			source := vdSource(t, row.ID)
+			got, err := pkg.Verify(context.Background(), source, conformancePolicy(), pkg.VerificationOptions{Support: pkg.VersionDeliverySupport(), Trust: pinnedTrust(pins)})
+			b, _ := json.Marshal(got.Result)
+			t.Logf("authority=%s actual=%s error=%v", conformance.VersionDeliverySpecCommit, b, err)
+			f := readVDFixture(t, row.ID)
+			compareExact(t, got.Result, f.Expected)
+			if got.Result.Structure == pkg.StructureValid && err != nil {
+				t.Fatal(err)
+			}
+			if got.Result.Representation == pkg.RepresentationSingleVersion && got.Result.HistoryCompleteness == pkg.HistoryFull {
+				t.Fatal("single version reported FULL")
+			}
+			if s, ok := source.(*memorySource); ok && s.closes != 1 {
+				t.Fatal("owning observation must close once", s.closes)
+			}
+		})
+		if ok {
+			passed++
+		}
+	}
+	t.Logf("Version Delivery Verifier: %d/%d fixtures pass (spec %s)", passed, ran, conformance.VersionDeliverySpecCommit)
+	if ran != 39 {
+		t.Fatal("unexpected Version Delivery inventory", ran)
+	}
+}
+
+// TestVersionDeliveryCapabilityFallback: a Verifier without the capability
+// fails closed on every representation and keeps legacy results elsewhere.
+func TestVersionDeliveryCapabilityFallback(t *testing.T) {
+	m := readVDManifest(t)
+	if len(m.CapabilityFallback) != 1 || m.CapabilityFallback[0].Capability != pkg.CapabilityVersionDelivery {
+		t.Fatal("fallback inventory", m.CapabilityFallback)
+	}
+	fallback := m.CapabilityFallback[0].Expected
+	fellBack := 0
+	for _, row := range m.Fixtures {
+		if !slices.Contains(row.Levels, vdLevel) {
+			continue
+		}
+		t.Run(row.ID, func(t *testing.T) {
+			got, err := pkg.Verify(context.Background(), vdSource(t, row.ID), conformancePolicy(), pkg.VerificationOptions{Support: pkg.CompleteSupport()})
+			// A legacy Verifier reports none of the chapter 12 dimensions.
+			if got.Result.Representation != pkg.RepresentationNotChecked || got.Result.VersionPayload != pkg.PayloadNotChecked || got.Result.RepresentationSignature != pkg.SignatureNotChecked || got.Result.RepresentationIdentity != pkg.IdentityUnknown || got.Result.SealedContext != pkg.SealedContextNotChecked {
+				t.Fatalf("legacy Verifier reported delivery dimensions: %+v", got.Result)
+			}
+			f := readVDFixture(t, row.ID)
+			switch {
+			case row.ID == "vd-zip-duplicate":
+				// PKG-CONTRACT-021: the unsafe archive is rejected before the
+				// capability is evaluated; the marker still says UNSUPPORTED.
+				if got.Result.Recognition != pkg.Unsupported || !slices.Contains(got.Result.ReasonCodes, pkg.ReasonUnsafeArchive) || err == nil {
+					t.Fatalf("%+v %v", got.Result, err)
+				}
+			case formatRequiresDelivery(t, row.ID):
+				fellBack++
+				compareExact(t, got.Result, fallback)
+				requireCode(t, err, pkg.ReasonUnknownRequiredCapability)
+			case slices.Contains(row.Levels, "Complete Reader"):
+				// Legacy levels: the base dimensions of the fixture apply.
+				var want map[string]json.RawMessage
+				_ = json.Unmarshal(f.Expected, &want)
+				for _, k := range []string{"representation", "version_payload", "representation_signature", "representation_identity", "sealed_context"} {
+					delete(want, k)
+				}
+				b, _ := json.Marshal(want)
+				compareExact(t, got.Result, b)
+			}
+		})
+	}
+	if fellBack == 0 {
+		t.Fatal("no capability fallback case ran")
+	}
+	t.Logf("capability fallback: %d representations fail closed with UNKNOWN_REQUIRED_CAPABILITY", fellBack)
+}

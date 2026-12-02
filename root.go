@@ -22,7 +22,24 @@ type RootInspection struct {
 	HeadManifest     *Manifest
 	evidenceObserved bool
 	evidencePresent  bool
+	// formatAccepted: format.json and its declarations passed recognition.
+	// delivery: the format declares a supported single-version delivery; the
+	// remaining checks belong to the chapter 12 reader, not this one.
+	formatAccepted bool
+	delivery       bool
+	// objectStoreAbsent: the only Core topology defect so far is a missing
+	// objects/sha256 directory; readRoot still fails, after HEAD checks.
+	objectStoreAbsent bool
 }
+
+// ErrVersionDeliveryInput rejects a single-version delivery representation
+// in an operation that needs a full-history Package (history, commit, scan,
+// export). Use ReadVersionDelivery/VerifyVersionDelivery or
+// PlanMaterializeVersion instead. It is not a protocol rejection.
+// errObjectStoreAbsent is returned only after every other Root check passed.
+var errObjectStoreAbsent = &ProtocolError{ReasonInvalidSchema, "missing Core control directory"}
+
+var ErrVersionDeliveryInput = errors.New("input is a single-version delivery representation, not a full-history Package")
 
 // ReadRoot inspects only the caller-designated Root. No recursive discovery,
 // alternate layout, filesystem ancestor search, DB or network is consulted.
@@ -30,7 +47,21 @@ type RootInspection struct {
 // signature verification remain separate operations. Use a Host snapshot to
 // bind this inspection and a Working Tree scan to one stable observation.
 func ReadRoot(ctx context.Context, source TreeReader, l Limits, support CapabilitySupport) (RootInspection, error) {
-	out := RootInspection{}
+	out, err := readRoot(ctx, source, l, support)
+	if err == nil && out.delivery {
+		return out, ErrVersionDeliveryInput
+	}
+	return out, err
+}
+
+// readRoot stops after recognition for a declared single-version delivery
+// (out.delivery); callers then apply the chapter 12 reader.
+func readRoot(ctx context.Context, source TreeReader, l Limits, support CapabilitySupport) (out RootInspection, err error) {
+	defer func() {
+		if err == nil && out.objectStoreAbsent {
+			err = errObjectStoreAbsent
+		}
+	}()
 	if err := l.Validate(); err != nil {
 		return out, err
 	}
@@ -96,7 +127,25 @@ func ReadRoot(ctx context.Context, source TreeReader, l Limits, support Capabili
 	if err != nil {
 		return out, err
 	}
-	if err = validateControlTree(nodes, out.Format); err != nil {
+	if supportsDelivery(support) {
+		if containsText(out.Format.RequiredCapabilities, CapabilityVersionDelivery) {
+			out.formatAccepted, out.delivery = true, true
+			return out, nil
+		}
+		// PKG-VDELIV-013: a namespace left behind after its declarations were
+		// stripped is a contradictory representation, not an unknown path.
+		for _, e := range entries {
+			if e.Path == deliveryDir || strings.HasPrefix(e.Path, deliveryDir+"/") {
+				return out, protocolError(ReasonInvalidRepresentation, "single-version namespace without its declarations")
+			}
+		}
+	}
+	out.formatAccepted = true
+	if e, ok := nodes[".packtell/objects/sha256"]; !ok || e.Kind != "directory" {
+		_, objects := nodes[".packtell/objects"]
+		out.objectStoreAbsent = !ok && !objects
+	}
+	if err = validateControlTree(nodes, out.Format, out.objectStoreAbsent); err != nil {
 		return out, err
 	}
 	b, err = readRootBytes(ctx, source, nodes, ".packtell/package.json", l.MaxJSONBytes)
@@ -195,7 +244,7 @@ func readRootBytes(ctx context.Context, source TreeReader, nodes map[string]Tree
 	return b, nil
 }
 
-func validateControlTree(nodes map[string]TreeEntry, f Format) error {
+func validateControlTree(nodes map[string]TreeEntry, f Format, objectStoreAbsent bool) error {
 	for _, p := range []string{".packtell/format.json", ".packtell/package.json", ".packtell/HEAD"} {
 		e, ok := nodes[p]
 		if !ok || e.Kind != "file" {
@@ -204,6 +253,9 @@ func validateControlTree(nodes map[string]TreeEntry, f Format) error {
 	}
 	for _, p := range []string{".packtell", ".packtell/versions", ".packtell/objects/sha256"} {
 		e, ok := nodes[p]
+		if p == ".packtell/objects/sha256" && objectStoreAbsent {
+			continue // reported by readRoot after the HEAD checks
+		}
 		if !ok || e.Kind != "directory" {
 			return schemaError("missing Core control directory")
 		}

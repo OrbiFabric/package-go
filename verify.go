@@ -48,8 +48,22 @@ type Verification struct {
 	Evidence   EvidenceVerification
 	// Committed is the scope that was verified; nil for a full verification.
 	Committed *CommittedScope
-	// Scope states explicitly which committed objects this result covers.
+	// Scope states explicitly which committed objects this result covers. A
+	// single-version representation is VERSION_SCOPED to its target Version.
 	Scope VerificationScope
+	// Delivery holds the chapter 12 observations of a verified single-version
+	// representation; nil for every other input.
+	Delivery *VersionDeliveryVerification
+	// SealedContexts lists the per-Version sealed_context states behind
+	// Result.SealedContext of a full-history Package (delivery-capable
+	// Verifier only, structure VALID). Versions without one are ABSENT.
+	SealedContexts []VersionSealedContext
+}
+
+// VersionSealedContext is one Version's sealed_context observation.
+type VersionSealedContext struct {
+	VersionID VersionID
+	State     SealedContextState
 }
 
 // ScopeKind names the committed-object coverage of a verification result.
@@ -126,7 +140,9 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 		if errors.As(err, &p) {
 			out.Result.AddReason(p.Code)
 		}
-		out.Scope = scopeOf(options.Committed)
+		if out.Result.Representation != RepresentationSingleVersion {
+			out.Scope = scopeOf(options.Committed)
+		}
 	}()
 	if err = l.Validate(); err != nil {
 		return out, err
@@ -166,13 +182,31 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 		}
 		err = errors.Join(err, observationErr)
 	}()
-	root, err := ReadRoot(ctx, snapshot, l, options.Support)
+	root, err := readRoot(ctx, snapshot, l, options.Support)
 	out.Result.Recognition = root.Recognition
 	if root.evidenceObserved && !root.evidencePresent {
 		out.Result.Evidence = EvidenceAbsent
 	}
+	// PKG-VDELIV-071: only a delivery-capable Verifier reports the new
+	// dimensions; every other Verifier keeps them NOT_CHECKED/UNKNOWN.
+	deliveryReader := supportsDelivery(options.Support)
+	if deliveryReader && root.formatAccepted && !root.delivery {
+		out.Result.Representation = RepresentationCompletePackage
+	}
+	if err == errObjectStoreAbsent {
+		// PKG-VDELIV-013: a stripped tree is evaluated truthfully; an absent
+		// object store stays a topology error, and a broken lineage is
+		// reported as well instead of being hidden behind it.
+		if _, historyErr := readHistory(ctx, snapshot, root, l, options.Support); historyErr != nil {
+			out.Result = rejectedVerification(out.Result, historyErr, false)
+		}
+	}
 	if err != nil {
 		out.Result = rejectedVerification(out.Result, err, true)
+		return out, err
+	}
+	if root.delivery {
+		err = verifyDelivery(ctx, snapshot, root, l, options, &out)
 		return out, err
 	}
 	h, err := readHistory(ctx, snapshot, root, l, options.Support)
@@ -285,6 +319,15 @@ func Verify(ctx context.Context, source SnapshotSource, l Limits, options Verifi
 			out.Result.AddReason(ReasonInvalidMetadata)
 		}
 	}
+	if deliveryReader {
+		out.Result.SealedContext, out.SealedContexts, err = sealedContextOf(ctx, h, l)
+		if err != nil {
+			return out, err
+		}
+		if out.Result.SealedContext == SealedContextInvalid {
+			out.Result.AddReason(ReasonInvalidMetadata)
+		}
+	}
 	// Borrowing binds Scan to this same observation; it cannot close or reopen
 	// the owning source. A working-only failure cannot rewrite committed facts.
 	scan, scanErr := Scan(ctx, borrowedTransferTree{snapshot}, l, options.Support, nil)
@@ -331,4 +374,25 @@ func rejectedVerification(result Result, err error, rootPhase bool) Result {
 		}
 	}
 	return result
+}
+
+// sealedContextOf aggregates PKG-VDELIV-052 over every committed Version:
+// INVALID over NOT_CHECKED (unknown schema) over VALID over ABSENT. It never
+// changes another dimension.
+func sealedContextOf(ctx context.Context, h History, l Limits) (SealedContextState, []VersionSealedContext, error) {
+	items := make([]VersionSealedContext, 0, len(h.Versions))
+	rank := map[SealedContextState]int{SealedContextAbsent: 0, SealedContextValid: 1, SealedContextNotChecked: 2, SealedContextInvalid: 3}
+	out := SealedContextAbsent
+	for _, v := range h.Versions {
+		_, state, err := ReadSealedContext(ctx, v.Version, v.Manifest, l)
+		var p *ProtocolError
+		if err != nil && !errors.As(err, &p) {
+			return SealedContextNotChecked, nil, err
+		}
+		items = append(items, VersionSealedContext{v.Version.VersionID, state})
+		if rank[state] > rank[out] {
+			out = state
+		}
+	}
+	return out, items, nil
 }

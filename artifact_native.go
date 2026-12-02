@@ -53,6 +53,9 @@ func (h *artifactHost) BeginArtifact(ctx context.Context) (ArtifactTransaction, 
 	return beginNativeArtifact(ctx, h.destination, h.limits)
 }
 func checkNativeArtifactSeparation(source SnapshotSource, host ArtifactHost) error {
+	if d, ok := source.(deliverySource); ok && d.p != nil {
+		source = d.p.source // a delivery plan reads payload from its source Root
+	}
 	s, ok := source.(*directorySource)
 	if !ok {
 		return nil

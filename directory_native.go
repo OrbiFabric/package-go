@@ -58,6 +58,9 @@ func (h *directoryHost) BeginDirectory(ctx context.Context) (DirectoryTransactio
 }
 
 func checkNativeDirectorySeparation(source SnapshotSource, host DirectoryHost) error {
+	if d, ok := source.(deliverySource); ok && d.p != nil {
+		source = d.p.source // a delivery plan reads payload from its source Root
+	}
 	s, ok := source.(*directorySource)
 	if !ok {
 		return nil

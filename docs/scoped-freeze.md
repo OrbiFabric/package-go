@@ -81,7 +81,7 @@ The Working entries are still the transaction's `List` result and identities are
 
 `Commit` and `CommitVersion` additionally check PKG-VDELIV-051 against the new Version before staging anything: an `internal` note target must resolve in the new Version (its Package, itself, or a same-kind manifest entry) and an `external` one must not (for example a removed file or an earlier Version); a reference is `internal` exactly when it names this Package and no other Version. Violations fail with `INVALID_METADATA`. A value with another schema is preserved byte-for-byte and not checked.
 
-`ReadSealedContext` returns `ABSENT`, `VALID`, `NOT_CHECKED` (unknown schema) or `INVALID` (`INVALID_METADATA`, never to be displayed as frozen context). `Verify` does not yet report the `sealed_context` result dimension.
+`ReadSealedContext` returns `ABSENT`, `VALID`, `NOT_CHECKED` (unknown schema) or `INVALID` (`INVALID_METADATA`, never to be displayed as frozen context). A Verifier whose support names the Version Delivery capability reports the independent `sealed_context` dimension; see [version delivery](version-delivery.md).
 
 ## Portable memory encoder
 
@@ -89,4 +89,4 @@ The Working entries are still the transaction's `List` result and identities are
 
 ## Not verified here
 
-Lineage beyond the parent and the completeness of `KnownIDs` under `Parent`; Working bytes listed in `UncheckedWorking`; objects outside the new manifest; signatures and evidence; portable memory under `Parent`. The `vd-*` Version Delivery conformance cases belong to the newer spec pin and are not run by this module's embedded conformance suite.
+Lineage beyond the parent and the completeness of `KnownIDs` under `Parent`; Working bytes listed in `UncheckedWorking`; objects outside the new manifest; signatures and evidence; portable memory under `Parent`. The `vd-*` Version Delivery conformance cases run against their own `d6210ea` asset snapshot; see [version delivery](version-delivery.md).
