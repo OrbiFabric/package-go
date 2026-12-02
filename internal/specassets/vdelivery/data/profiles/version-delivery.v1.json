@@ -1,0 +1,52 @@
+{
+  "id": "orbifabric.package.profile.version-delivery.v1",
+  "protocol": "orbifabric.package",
+  "protocol_version": "2.0",
+  "tree_profile": "orbifabric.package-tree.v1",
+  "required_capabilities": [
+    "orbifabric.package.capability.content-sha256.v1",
+    "orbifabric.package.capability.linear-history.v1",
+    "orbifabric.package.capability.version-delivery.v1"
+  ],
+  "required_capabilities_also": "every required capability frozen in the target version.json",
+  "extension": {
+    "namespace": "orbifabric.package.version-delivery",
+    "required_capability": "orbifabric.package.capability.version-delivery.v1"
+  },
+  "mutually_exclusive_profiles": [
+    "orbifabric.package.profile.complete.v1"
+  ],
+  "required_paths": [
+    ".packtell/format.json",
+    ".packtell/package.json",
+    ".packtell/HEAD",
+    ".packtell/versions/<HEAD>/version.json",
+    ".packtell/versions/<HEAD>/manifest.json",
+    ".packtell/extensions/orbifabric.package.version-delivery/representation.json"
+  ],
+  "optional_paths": [
+    ".packtell/verification/versions/<HEAD>/<signature_id>.json",
+    ".packtell/extensions/orbifabric.package.version-delivery/attachment.json",
+    ".packtell/extensions/orbifabric.package.version-delivery/signatures/<signature_id>.json",
+    ".packtell/objects/ (empty directories only)"
+  ],
+  "forbidden_paths": [
+    ".packtell/objects/** regular files",
+    ".packtell/metadata/",
+    ".packtell/history/",
+    ".packtell/evidence/",
+    ".packtell/extensions/<any other namespace>/",
+    ".packtell/versions/<any Version other than HEAD>/",
+    ".packtell/verification/versions/<any Version other than HEAD>/"
+  ],
+  "history_enumeration": "exactly one committed Version, equal to HEAD; a non-null parent_version_id is an out-of-scope external ancestor, never MISSING_PARENT and never a claim about ancestors",
+  "content_carrier": "root payload equals the HEAD manifest exactly: derived paths, kinds, empty folders, ContentID and size; no object store",
+  "history_completeness": "NOT_APPLICABLE; never FULL",
+  "network_allowed": false,
+  "working_tree_may_be_dirty": false,
+  "signatures_required_by_profile": false,
+  "formal_delivery_gate": "at least one VALID representation signature",
+  "evidence": "absent in v1; delivery.v1 is not embedded",
+  "verification_clause": "PKG-VDELIV-070",
+  "signature_policy_clause": "PKG-VDELIV-060"
+}

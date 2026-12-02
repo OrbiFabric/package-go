@@ -174,7 +174,16 @@ func PublishDirectory(ctx context.Context, source SnapshotSource, host Directory
 }
 
 func validateDirectoryTree(ctx context.Context, source TreeReader, l Limits, support CapabilitySupport) (History, error) {
-	h, err := ReadHistory(ctx, source, l, support)
+	root, err := readRoot(ctx, source, l, support)
+	if err == nil && root.delivery {
+		// A single-version representation (support must name the delivery
+		// capability) is written only when it is an exact delivery.
+		return validateDeliveryTree(ctx, source, root, l, support)
+	}
+	if err != nil {
+		return History{}, err
+	}
+	h, err := readHistory(ctx, source, root, l, support)
 	if err != nil {
 		return History{}, err
 	}

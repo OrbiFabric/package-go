@@ -83,6 +83,11 @@ func ReadFormat(ctx context.Context, r io.Reader, limits Limits, support Capabil
 	if m["protocol"] != Protocol || m["protocol_version"] != ProtocolVersion || m["tree_profile"] != TreeProfile {
 		return Format{}, Unsupported, protocolError(ReasonUnsupportedProtocol, "unsupported protocol/version/tree")
 	}
+	if supportsDelivery(support) {
+		if err := checkDeliveryDeclaration(m); err != nil {
+			return Format{}, Recognized, err
+		}
+	}
 	f, err := parseFormat(m)
 	if err != nil {
 		return Format{}, Recognized, err
