@@ -35,6 +35,20 @@ if args.spec_dir:
 else:
     print('Upstream git-tree comparison: NOT_RUN (--spec-dir required)')
 
+# The Version Delivery snapshot is a separate verbatim subset at its own pin.
+vd_lock = json.loads((root / 'internal/specassets/vdelivery/checksums.json').read_text())
+vd_authority = 'd6210ea230a629d550eab3ab741593c5645463b8'
+assert vd_lock['authority'] == vd_authority
+vd_snapshot = root / 'internal/specassets/vdelivery/data'
+assert {p.relative_to(vd_snapshot).as_posix() for p in vd_snapshot.rglob('*.json')} == set(vd_lock['sha256'])
+for name, digest in vd_lock['sha256'].items():
+    data = (vd_snapshot / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == digest, name
+    if args.spec_dir:
+        assert data == subprocess.check_output(['git', '-C', str(args.spec_dir), 'show', vd_authority + ':' + name]), name
+if args.spec_dir:
+    print(f'Exact Version Delivery git-tree assets at {vd_authority[:7]}: {len(vd_lock["sha256"])} PASS')
+
 raw = subprocess.check_output(['go', 'list', '-deps', '-json', './...'], cwd=root, text=True)
 decoder = json.JSONDecoder()
 packages = []
