@@ -40,16 +40,19 @@
     "orbifabric.package.capability.content-sha256.v1",
     "orbifabric.package.capability.portable-memory.v1",
     "orbifabric.package.capability.version-signature.v1",
-    "orbifabric.package.capability.delivery-evidence.v1"
+    "orbifabric.package.capability.delivery-evidence.v1",
+    "orbifabric.package.capability.version-delivery.v1"
   ],
   "profiles": [
-    "orbifabric.package.profile.complete.v1"
+    "orbifabric.package.profile.complete.v1",
+    "orbifabric.package.profile.version-delivery.v1"
   ],
   "evidence_kinds": [
     "cloud_anchor",
     "package_witness",
     "delivery_receipt",
-    "lifecycle_witness"
+    "lifecycle_witness",
+    "version_delivery_receipt"
   ],
   "working_states": [
     "UNBORN",
@@ -72,7 +75,8 @@
     "FULL",
     "NOT_FULL",
     "INVALID",
-    "NOT_CHECKED"
+    "NOT_CHECKED",
+    "NOT_APPLICABLE"
   ],
   "signature_states": [
     "VALID",
@@ -111,7 +115,13 @@
     "UNSAFE_ARCHIVE",
     "STALE_HEAD",
     "INVALID_METADATA",
-    "INVALID_EVIDENCE"
+    "INVALID_EVIDENCE",
+    "VERSION_PAYLOAD_MISMATCH",
+    "REPRESENTATION_BINDING_MISMATCH",
+    "INVALID_REPRESENTATION",
+    "INVALID_ATTACHMENT",
+    "RECEIPT_REPRESENTATION_MISMATCH",
+    "RECEIPT_ARTIFACT_MISMATCH"
   ],
   "committed_integrity": [
     "VALID",
@@ -123,6 +133,43 @@
     "VALID",
     "INVALID",
     "ABSENT",
+    "NOT_CHECKED"
+  ],
+  "representation": [
+    "COMPLETE_PACKAGE",
+    "SINGLE_VERSION",
+    "NOT_CHECKED"
+  ],
+  "version_payload": [
+    "EXACT",
+    "MISMATCH",
+    "NOT_CHECKED"
+  ],
+  "representation_signature_states": [
+    "VALID",
+    "INVALID",
+    "ABSENT",
+    "NOT_CHECKED"
+  ],
+  "sealed_context": [
+    "VALID",
+    "INVALID",
+    "ABSENT",
+    "NOT_CHECKED"
+  ],
+  "attachment": [
+    "PRESENT_UNSIGNED",
+    "ABSENT",
+    "INVALID",
+    "NOT_CHECKED"
+  ],
+  "receipt": [
+    "VALID",
+    "INVALID"
+  ],
+  "receipt_match": [
+    "MATCH",
+    "MISMATCH",
     "NOT_CHECKED"
   ]
 }

@@ -55,8 +55,19 @@ func sharedLevelManifest(t *testing.T) sharedManifest {
 	if err = json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
+	// The shared manifest also lists the chapter 12 levels and vd-* fixtures;
+	// those live in the Version Delivery snapshot and run in
+	// version_delivery_conformance_test.go.
+	m.Levels = slices.DeleteFunc(m.Levels, isVersionDeliveryLevel)
+	m.Fixtures = slices.DeleteFunc(m.Fixtures, func(row struct {
+		ID     string   `json:"id"`
+		Levels []string `json:"levels"`
+		SHA256 string   `json:"sha256"`
+	}) bool {
+		return !isBaseSuiteFixture(row.ID)
+	})
 	if len(m.Levels) != 7 || len(m.Fixtures) != 45 || len(m.WriterOperations) != 2 {
-		t.Fatal("authority inventory", m)
+		t.Fatal("authority inventory", len(m.Levels), len(m.Fixtures), len(m.WriterOperations))
 	}
 	return m
 }

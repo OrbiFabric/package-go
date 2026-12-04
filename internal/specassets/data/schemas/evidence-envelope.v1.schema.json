@@ -12,7 +12,8 @@
         "cloud_anchor",
         "package_witness",
         "delivery_receipt",
-        "lifecycle_witness"
+        "lifecycle_witness",
+        "version_delivery_receipt"
       ]
     },
     "subject": {
@@ -28,6 +29,9 @@
         },
         {
           "$ref": "https://orbifabric.org/package/schemas/lifecycle-witness-subject.v1.schema.json"
+        },
+        {
+          "$ref": "https://orbifabric.org/package/schemas/version-delivery-receipt-subject.v1.schema.json"
         }
       ]
     },

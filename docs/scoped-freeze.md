@@ -89,4 +89,4 @@ The Working entries are still the transaction's `List` result and identities are
 
 ## Not verified here
 
-Lineage beyond the parent and the completeness of `KnownIDs` under `Parent`; Working bytes listed in `UncheckedWorking`; objects outside the new manifest; signatures and evidence; portable memory under `Parent`. The `vd-*` Version Delivery conformance cases run against their own `d6210ea` asset snapshot; see [version delivery](version-delivery.md).
+Lineage beyond the parent and the completeness of `KnownIDs` under `Parent`; Working bytes listed in `UncheckedWorking`; objects outside the new manifest; signatures and evidence; portable memory under `Parent`. The `vd-*` Version Delivery conformance cases run against their own asset snapshot (now at `b5345575`); see [version delivery](version-delivery.md).

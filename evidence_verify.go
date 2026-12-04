@@ -208,6 +208,10 @@ func verifyEvidence(ctx context.Context, source TreeReader, h History, memory Po
 		}
 		e, checkErr := ReadEvidenceEnvelope(ctx, bytes.NewReader(b), l)
 		item.Kind = e.Kind
+		if checkErr == nil && e.Kind == VersionDeliveryReceiptKind {
+			// PKG-VDELIV-065: this receipt lives outside every Package.
+			checkErr = protocolError(ReasonInvalidEvidence, "a single-version delivery receipt is never embedded")
+		}
 		if checkErr == nil {
 			envelopes[id] = e
 			item.Identity = IdentityUntrusted

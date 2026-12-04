@@ -12,7 +12,7 @@ import (
 	"io/fs"
 )
 
-const Commit = "181f9c2048b7cad346044a6fa4a15096166e83d4"
+const Commit = "b5345575d66b5eba116a8ef0733aab9b53d550c5"
 
 //go:embed data checksums.json
 var snapshot embed.FS

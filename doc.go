@@ -8,7 +8,7 @@
 package packagego
 
 const (
-	SpecCommit                 = "181f9c2048b7cad346044a6fa4a15096166e83d4"
+	SpecCommit                 = "b5345575d66b5eba116a8ef0733aab9b53d550c5"
 	Protocol                   = "orbifabric.package"
 	ProtocolVersion            = "2.0"
 	TreeProfile                = "orbifabric.package-tree.v1"

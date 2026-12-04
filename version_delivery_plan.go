@@ -26,10 +26,18 @@ type VersionDeliveryRequest struct {
 	// include with their original bytes. Each must verify VALID; none are
 	// fabricated. Empty includes none (version_signature_ids is then []).
 	VersionSignatures []SignatureID
-	// Attachment, when set, becomes attachment.json: delivery material, not
+	// Attachment, when set, becomes attachment.json: unsigned delivery
+	// material outside the representation digest and every signature, never
 	// part of the frozen Version. It must hold no credential, token, private
-	// key, signed URL, absolute local path or database ID (PKG-VDELIV-040).
+	// key, signed URL, absolute local path, database row ID, access code,
+	// delivery link or recipient contact (PKG-VDELIV-040). An online delivery
+	// usually sets none.
 	Attachment *VersionDeliveryAttachmentFacts
+	// Shared marks a representation meant for several deliveries or
+	// recipients (PKG-VDELIV-041): an Attachment with RecipientLabel or
+	// Purpose is then rejected. Recipients are told apart only by Host
+	// delivery records, never by rewriting the representation.
+	Shared bool
 	// At is created_at of the descriptor/attachment and the UUIDv7 time.
 	At time.Time
 	// Entropy for representation_id/attachment_id; nil uses crypto/rand.
@@ -43,8 +51,39 @@ type VersionDeliveryRequest struct {
 	HostCommitted bool
 }
 
+// VersionDeliveryAttachmentFacts are the caller-selected optional fields of
+// attachment.json; schema, attachment_id and created_at are allocated by the
+// SDK. DeliveryID is the Host's delivery record identity (offline deliveries
+// only); SenderProfile references the sender's public profile.
 type VersionDeliveryAttachmentFacts struct {
 	Title, Message, RecipientLabel, Purpose *string
+	DeliveryID                              *DeliveryID
+	SenderProfile                           *SenderProfile
+}
+
+// checkSharedAttachment applies the PKG-VDELIV-041 writer guard.
+func checkSharedAttachment(facts *VersionDeliveryAttachmentFacts, shared bool) error {
+	if shared && facts != nil && (facts.RecipientLabel != nil || facts.Purpose != nil) {
+		return schemaError("a shared representation must not carry recipient_label or purpose")
+	}
+	return nil
+}
+
+// newDeliveryAttachment builds and schema-checks attachment.json bytes.
+func newDeliveryAttachment(ctx context.Context, facts *VersionDeliveryAttachmentFacts, id UUID, createdAt string, l Limits) (VersionDeliveryAttachment, []byte, error) {
+	a := VersionDeliveryAttachment{Schema: VersionDeliveryAttachmentSchema, AttachmentID: id, CreatedAt: createdAt, Title: facts.Title, Message: facts.Message, RecipientLabel: facts.RecipientLabel, Purpose: facts.Purpose, DeliveryID: facts.DeliveryID, SenderProfile: facts.SenderProfile}
+	if err := validateOptionalValue(ctx, a.value(), l, 0); err != nil {
+		return VersionDeliveryAttachment{}, nil, err
+	}
+	a, err := parseDeliveryAttachment(a.value())
+	if err != nil {
+		return VersionDeliveryAttachment{}, nil, err
+	}
+	b, err := CanonicalJSON(ctx, a.value(), l)
+	if err != nil {
+		return VersionDeliveryAttachment{}, nil, err
+	}
+	return a, b, nil
 }
 
 // VersionDeliveryPlan is a sealed, immutable plan of one single-version
@@ -54,7 +93,10 @@ type VersionDeliveryAttachmentFacts struct {
 type VersionDeliveryPlan struct{ state *deliveryPlan }
 
 type deliveryPlan struct {
-	source     SnapshotSource
+	source SnapshotSource
+	// inPlace: payload bytes are read at their payload paths of source (an
+	// existing representation) instead of from committed objects.
+	inPlace    bool
 	l          Limits
 	support    CapabilitySupport
 	entries    []TreeEntry
@@ -169,9 +211,12 @@ func (s *deliverySnapshot) Open(ctx context.Context, path string) (io.ReadCloser
 	if !ok || s.inner == nil {
 		return nil, fs.ErrNotExist
 	}
-	objectPath, err := ref.ObjectPath()
-	if err != nil {
-		return nil, err
+	objectPath := path
+	if !s.p.inPlace {
+		var err error
+		if objectPath, err = ref.ObjectPath(); err != nil {
+			return nil, err
+		}
 	}
 	r, err := s.inner.Open(ctx, objectPath)
 	if err != nil {
@@ -253,6 +298,9 @@ func PlanVersionDelivery(ctx context.Context, source SnapshotSource, request Ver
 	}
 	createdAt, err := Timestamp(request.At)
 	if err != nil {
+		return out, err
+	}
+	if err = checkSharedAttachment(request.Attachment, request.Shared); err != nil {
 		return out, err
 	}
 	support = withDeliverySupport(support)
@@ -386,31 +434,20 @@ func PlanVersionDelivery(ctx context.Context, source SnapshotSource, request Ver
 		return out, err
 	}
 	used = append(used, representationID)
-	var attachmentRef *ContentID
 	if request.Attachment != nil {
 		id, err := generator.Generate(ctx, request.At)
 		if err != nil {
 			return out, err
 		}
 		used = append(used, id)
-		facts := request.Attachment
-		a := VersionDeliveryAttachment{Schema: VersionDeliveryAttachmentSchema, AttachmentID: id, CreatedAt: createdAt, Title: facts.Title, Message: facts.Message, RecipientLabel: facts.RecipientLabel, Purpose: facts.Purpose}
-		if a, err = parseDeliveryAttachment(a.value()); err != nil {
-			return out, err
-		}
-		if err = validateOptionalValue(ctx, a.value(), l, 0); err != nil {
-			return out, err
-		}
-		b, err := CanonicalJSON(ctx, a.value(), l)
+		a, b, err := newDeliveryAttachment(ctx, request.Attachment, id, createdAt, l)
 		if err != nil {
 			return out, err
 		}
-		digest := ContentIDForBytes(b)
-		attachmentRef = &digest
 		p.attachment = &a
 		p.documents[deliveryDir+"/attachment.json"] = b
 	}
-	p.descriptor = VersionDeliveryDescriptor{Schema: VersionDeliveryDomain, RepresentationID: RepresentationID(representationID), Scope: deliveryScope, PackageID: pkg.PackageID, VersionID: v.VersionID, VersionSubjectDigest: subjectDigest, ManifestDigest: subject.ManifestDigest, ContentCommitment: subject.ContentCommitment, PayloadCarrier: deliveryCarrier, VersionSignatureIDs: signatureIDs, AttachmentDigest: attachmentRef, CreatedAt: createdAt}
+	p.descriptor = VersionDeliveryDescriptor{Schema: VersionDeliveryDomain, RepresentationID: RepresentationID(representationID), Scope: deliveryScope, PackageID: pkg.PackageID, VersionID: v.VersionID, VersionSubjectDigest: subjectDigest, ManifestDigest: subject.ManifestDigest, ContentCommitment: subject.ContentCommitment, PayloadCarrier: deliveryCarrier, VersionSignatureIDs: signatureIDs, CreatedAt: createdAt}
 	if p.digest, err = RepresentationDigest(ctx, p.descriptor, l); err != nil {
 		return out, err
 	}
@@ -540,6 +577,9 @@ func (p *deliveryPlan) seal(ctx context.Context, payload []TreeEntry) error {
 	}
 	if r.d.RepresentationDigest != p.digest {
 		return protocolError(ReasonRepresentationBinding, "planned descriptor does not read back")
+	}
+	if want := (p.attachment != nil); want != (r.d.AttachmentState == AttachmentPresentUnsigned) || !want && r.d.AttachmentState != AttachmentAbsent {
+		return schemaError("planned attachment does not read back")
 	}
 	return nil
 }
@@ -676,4 +716,150 @@ func SignVersionDelivery(ctx context.Context, plan VersionDeliveryPlan, signer S
 		return fail(errors.Join(err, protocolError(ReasonBadSignature, "representation signature does not verify")))
 	}
 	return VersionDeliveryPlan{&next}, envelope, nil
+}
+
+// VersionDeliveryAttachmentRewrite selects the new unsigned attachment.json
+// of an existing representation.
+type VersionDeliveryAttachmentRewrite struct {
+	// Attachment becomes the new attachment.json; nil removes it.
+	Attachment *VersionDeliveryAttachmentFacts
+	// Shared applies the PKG-VDELIV-041 guard of VersionDeliveryRequest.
+	Shared bool
+	// At is created_at of the new attachment and the time of its new
+	// attachment_id. Unused when Attachment is nil.
+	At time.Time
+	// Entropy for the attachment_id; nil uses crypto/rand.
+	Entropy io.Reader
+	// ReservedIDs are further identities the new attachment_id must not reuse.
+	ReservedIDs []UUID
+}
+
+// RewriteVersionDeliveryAttachment plans the same representation with only
+// attachment.json replaced or removed (PKG-VDELIV-040/081): for example a new
+// note for another delivery of an already signed artifact. source is an
+// existing representation: NewZIPSource over an earlier artifact, a Directory
+// or plan.Source(). It must be an exact delivery with no invalid
+// VersionSignature or representation signature, as the codecs require; an
+// INVALID attachment in the source does not matter and is replaced. The
+// descriptor, representation digest, every signature, every other control
+// document and the payload are reused byte for byte; nothing is re-signed and
+// no Signer is involved. The returned plan feeds WriteZIP/PublishDirectory with
+// VersionDeliverySupport(): the new artifact keeps representation_id,
+// representation_digest and every signature, while its artifact digest
+// changes. Payload bytes are re-read from source and re-hashed on every write.
+// support is extended with the delivery capability (CompleteSupport when it
+// names none).
+func RewriteVersionDeliveryAttachment(ctx context.Context, source SnapshotSource, request VersionDeliveryAttachmentRewrite, l Limits, support CapabilitySupport) (out VersionDeliveryPlan, err error) {
+	if err = l.Validate(); err != nil {
+		return out, err
+	}
+	if err = ctx.Err(); err != nil {
+		return out, err
+	}
+	if source == nil {
+		return out, schemaError("missing Version Delivery source")
+	}
+	var createdAt string
+	if request.Attachment != nil {
+		if createdAt, err = Timestamp(request.At); err != nil {
+			return out, err
+		}
+	}
+	if err = checkSharedAttachment(request.Attachment, request.Shared); err != nil {
+		return out, err
+	}
+	if len(support.Capabilities) == 0 {
+		support = CompleteSupport()
+	}
+	support = withDeliverySupport(support)
+	snapshot, err := source.BeginSnapshot(ctx)
+	if err != nil {
+		if snapshot != nil {
+			err = errors.Join(err, snapshot.Close())
+		}
+		return out, err
+	}
+	if snapshot == nil {
+		return out, schemaError("missing Version Delivery observation")
+	}
+	defer func() {
+		err = errors.Join(err, snapshot.Close())
+		if err != nil {
+			out = VersionDeliveryPlan{}
+		}
+	}()
+	root, err := readRoot(ctx, snapshot, l, support)
+	if err != nil {
+		return out, err
+	}
+	if !root.delivery {
+		return out, ErrNotVersionDelivery
+	}
+	r, err := readExactDelivery(ctx, snapshot, root, l, support)
+	if err != nil {
+		return out, err
+	}
+	d := r.d
+	p := &deliveryPlan{source: source, inPlace: true, l: l, support: support, documents: map[string][]byte{}, objects: map[string]ContentObjectRef{}, descriptor: d.Descriptor, digest: d.RepresentationDigest}
+	nodes := map[string]TreeEntry{}
+	for _, e := range d.Entries {
+		nodes[e.Path] = e
+	}
+	attachmentPath := deliveryDir + "/attachment.json"
+	for _, e := range d.Entries {
+		if e.Kind != "file" || !strings.HasPrefix(e.Path, ".packtell/") || e.Path == attachmentPath {
+			continue
+		}
+		if p.documents[e.Path], err = readRootBytes(ctx, snapshot, nodes, e.Path, l.MaxJSONBytes); err != nil {
+			return out, err
+		}
+	}
+	paths, err := d.Manifest.Paths(ctx, l)
+	if err != nil {
+		return out, err
+	}
+	planned := []TreeEntry{}
+	used := []UUID{UUID(d.Package.PackageID), UUID(d.Version.VersionID), UUID(d.Descriptor.RepresentationID)}
+	for _, e := range d.Manifest.Entries {
+		used = append(used, e.ID())
+		path := paths[e.ID()]
+		if e.Kind == "folder" {
+			planned = append(planned, TreeEntry{Path: path, Kind: "directory"})
+			continue
+		}
+		p.objects[path] = ContentObjectRef{e.ContentID, e.Size}
+		planned = append(planned, TreeEntry{Path: path, Kind: "file", Size: e.Size})
+	}
+	for _, id := range d.Descriptor.VersionSignatureIDs {
+		used = append(used, UUID(id))
+	}
+	for _, s := range r.repSigs {
+		used = append(used, UUID(s.id))
+		p.signatures = append(p.signatures, s.envelope)
+	}
+	if err = snapshot.CheckStable(ctx); err != nil {
+		return out, err
+	}
+	if request.Attachment != nil {
+		generator, err := NewIDGenerator(request.Entropy, append(slices.Clone(used), request.ReservedIDs...))
+		if err != nil {
+			return out, err
+		}
+		id, err := generator.Generate(ctx, request.At)
+		if err != nil {
+			return out, err
+		}
+		used = append(used, id)
+		a, b, err := newDeliveryAttachment(ctx, request.Attachment, id, createdAt, l)
+		if err != nil {
+			return out, err
+		}
+		p.attachment = &a
+		p.documents[attachmentPath] = b
+	}
+	p.used = used
+	if err = p.seal(ctx, planned); err != nil {
+		return out, err
+	}
+	return VersionDeliveryPlan{p}, nil
 }

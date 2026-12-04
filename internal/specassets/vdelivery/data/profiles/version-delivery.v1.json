@@ -46,7 +46,8 @@
   "working_tree_may_be_dirty": false,
   "signatures_required_by_profile": false,
   "formal_delivery_gate": "at least one VALID representation signature",
-  "evidence": "absent in v1; delivery.v1 is not embedded",
+  "evidence": "absent in v1; delivery.v1 is not embedded; delivery receipts are separate objects using version-delivery-receipt-subject.v1 (PKG-VDELIV-065/066)",
+  "attachment": "optional unsigned delivery information: outside representation_digest and every signature; reported only in the separate attachment dimension (PKG-VDELIV-040/073)",
   "verification_clause": "PKG-VDELIV-070",
   "signature_policy_clause": "PKG-VDELIV-060"
 }

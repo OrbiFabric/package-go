@@ -29,8 +29,11 @@ type VersionDelivery struct {
 	SubjectDigest        ContentID
 	Descriptor           VersionDeliveryDescriptor
 	RepresentationDigest ContentID
-	// Attachment is delivery material, never part of the frozen Version.
+	// Attachment is the unsigned attachment.json when AttachmentState is
+	// PRESENT_UNSIGNED, otherwise nil. It is delivery material outside every
+	// signature and never part of the frozen Version (PKG-VDELIV-040/073).
 	Attachment         *VersionDeliveryAttachment
+	AttachmentState    AttachmentState
 	SealedContext      *SealedContext
 	SealedContextState SealedContextState
 	// Entries is the whole preflighted tree, control and payload.
@@ -58,7 +61,8 @@ type VersionDeliveryVerification struct {
 
 // ExactDelivery is the PKG-VDELIV-072 acceptance of an exact single-version
 // delivery: recognized, structurally valid, SINGLE_VERSION, committed
-// integrity VALID, payload EXACT and no INVALID dimension. A verification
+// integrity VALID, payload EXACT and no INVALID dimension other than the
+// unsigned attachment (PKG-VDELIV-073). A verification
 // interrupted before its representation signatures were evaluated (for
 // example by a trust-policy error) is not accepted.
 func (r Result) ExactDelivery() bool {
@@ -290,17 +294,6 @@ func readDelivery(ctx context.Context, source TreeReader, root RootInspection, l
 	if err != nil {
 		return r, schemaFailure(err)
 	}
-	if e, ok := nodes[deliveryDir+"/attachment.json"]; ok && e.Kind == "file" {
-		value, err = namespace(deliveryDir + "/attachment.json")
-		var a VersionDeliveryAttachment
-		if err == nil {
-			a, err = parseDeliveryAttachment(value)
-		}
-		if err != nil {
-			return r, schemaFailure(err)
-		}
-		r.d.Attachment = &a
-	}
 	for _, e := range root.Entries {
 		name, ok := strings.CutPrefix(e.Path, deliveryDir+"/signatures/")
 		if !ok || e.Kind != "file" {
@@ -335,20 +328,47 @@ func readDelivery(ctx context.Context, source TreeReader, root RootInspection, l
 		present = append(present, SignatureID(strings.TrimSuffix(p[strings.LastIndexByte(p, '/')+1:], ".json")))
 	}
 	slices.Sort(present)
-	var attachment *ContentID
-	if r.d.Attachment != nil {
-		digest, err := attachmentDigest(ctx, *r.d.Attachment, l)
-		if err != nil {
-			return r, err
-		}
-		attachment = &digest
-	}
 	d := r.d.Descriptor
-	if d.PackageID != pid || d.VersionID != VersionID(head) || d.VersionSubjectDigest != r.d.SubjectDigest || d.ManifestDigest != r.d.Subject.ManifestDigest || d.ContentCommitment != r.d.Subject.ContentCommitment || !slices.Equal(d.VersionSignatureIDs, present) || (attachment == nil) != (d.AttachmentDigest == nil) || attachment != nil && *attachment != *d.AttachmentDigest {
+	if d.PackageID != pid || d.VersionID != VersionID(head) || d.VersionSubjectDigest != r.d.SubjectDigest || d.ManifestDigest != r.d.Subject.ManifestDigest || d.ContentCommitment != r.d.Subject.ContentCommitment || !slices.Equal(d.VersionSignatureIDs, present) {
 		return r, protocolError(ReasonRepresentationBinding, "representation descriptor disagrees with the delivered Version")
 	}
 	r.stage = stageBound
+	// The unsigned attachment is evaluated after binding, in its own
+	// dimension only (PKG-VDELIV-072/073).
+	if r.d.Attachment, r.d.AttachmentState, err = readDeliveryAttachment(ctx, source, nodes, l); err != nil {
+		return r, err
+	}
 	return r, ctx.Err()
+}
+
+// readDeliveryAttachment reports attachment.json in its own dimension
+// (PKG-VDELIV-073): ABSENT, PRESENT_UNSIGNED when it parses (PKG-CONTRACT-009)
+// and passes its v1 schema, otherwise INVALID. A protocol failure of this
+// file, including its byte policy, is never a structure or signature failure;
+// only cancellation and Host I/O errors are returned.
+func readDeliveryAttachment(ctx context.Context, source TreeReader, nodes map[string]TreeEntry, l Limits) (*VersionDeliveryAttachment, AttachmentState, error) {
+	path := deliveryDir + "/attachment.json"
+	if e, ok := nodes[path]; !ok || e.Kind != "file" {
+		return nil, AttachmentAbsent, nil
+	}
+	b, err := readRootBytes(ctx, source, nodes, path, l.MaxJSONBytes)
+	var a VersionDeliveryAttachment
+	if err == nil {
+		var v any
+		if v, err = ReadProtocolJSON(ctx, bytes.NewReader(b), l); err == nil {
+			if err = validateOptionalValue(ctx, v, l, 0); err == nil {
+				a, err = parseDeliveryAttachment(v)
+			}
+		}
+	}
+	if err != nil {
+		var p *ProtocolError
+		if errors.As(err, &p) && ctx.Err() == nil {
+			return nil, AttachmentInvalid, nil
+		}
+		return nil, AttachmentNotChecked, err
+	}
+	return &a, AttachmentPresentUnsigned, nil
 }
 
 // compareDeliveryPayload hashes every manifest file at its derived payload
@@ -465,12 +485,11 @@ func verifyDeliveryAttestations(ctx context.Context, source TreeReader, r delive
 	for _, e := range d.Entries {
 		nodes[e.Path] = e
 	}
+	// The unsigned attachment's IDs are deliberately not reserved here: an
+	// added or edited attachment.json must not change a signature result.
 	used := map[UUID]bool{UUID(d.Package.PackageID): true, UUID(d.Version.VersionID): true, UUID(d.Descriptor.RepresentationID): true}
 	for _, e := range d.Manifest.Entries {
 		used[e.ID()] = true
-	}
-	if d.Attachment != nil {
-		used[d.Attachment.AttachmentID] = true
 	}
 	items := []SignatureItem{}
 	if len(r.versionSigs) != 0 && !containsText(support.Capabilities, CapabilityVersionSignature) {
@@ -574,6 +593,12 @@ func verifyDelivery(ctx context.Context, source TreeReader, root RootInspection,
 	result.Structure = StructureValid
 	result.CommittedIntegrity = payload.Integrity
 	result.VersionPayload = payload.State
+	// INVALID_ATTACHMENT (and the consequently absent OK) describes only the
+	// attachment dimension; ExactDelivery/FormalDelivery ignore it.
+	result.Attachment = r.d.AttachmentState
+	if result.Attachment == AttachmentInvalid {
+		result.AddReason(ReasonInvalidAttachment)
+	}
 	out.Delivery = &VersionDeliveryVerification{Delivery: r.d, Payload: payload}
 	versions, representations, err := verifyDeliveryAttestations(ctx, source, r, l, options.Support, options.Trust)
 	if err != nil {
@@ -581,7 +606,8 @@ func verifyDelivery(ctx context.Context, source TreeReader, root RootInspection,
 		return err
 	}
 	if containsReason(versions.ReasonCodes, ReasonInvalidSchema) {
-		result.Structure, result.CommittedIntegrity, result.VersionPayload = StructureInvalid, IntegrityNotChecked, PayloadNotChecked
+		result.Structure, result.CommittedIntegrity, result.VersionPayload, result.Attachment = StructureInvalid, IntegrityNotChecked, PayloadNotChecked, AttachmentNotChecked
+		result.ReasonCodes = slices.DeleteFunc(result.ReasonCodes, func(c ReasonCode) bool { return c == ReasonInvalidAttachment })
 		out.Delivery = nil
 		return schemaError("known signature control schema is invalid")
 	}
@@ -601,33 +627,44 @@ func verifyDelivery(ctx context.Context, source TreeReader, root RootInspection,
 	return nil
 }
 
+// readExactDelivery reads a representation and requires an exact payload and
+// no invalid VersionSignature or representation signature. The unsigned
+// attachment never affects this gate (PKG-VDELIV-073).
+func readExactDelivery(ctx context.Context, source TreeReader, root RootInspection, l Limits, support CapabilitySupport) (deliveryRead, error) {
+	r, err := readDelivery(ctx, source, root, l, support)
+	if err != nil {
+		return r, err
+	}
+	payload, err := compareDeliveryPayload(ctx, source, r.d, l)
+	if err != nil {
+		return r, err
+	}
+	switch {
+	case payload.Integrity == IntegrityInvalid:
+		return r, protocolError(ReasonObjectHashMismatch, "delivered payload bytes disagree with the manifest")
+	case payload.Integrity == IntegrityUnavailable:
+		return r, protocolError(ReasonMissingObject, "delivered payload file is absent")
+	case payload.State != PayloadExact:
+		return r, protocolError(ReasonVersionPayloadMismatch, "delivered payload is not exactly the manifest")
+	}
+	versions, representations, err := verifyDeliveryAttestations(ctx, source, r, l, support, nil)
+	if err != nil {
+		return r, err
+	}
+	if versions.State == SignatureInvalid || representations.State == SignatureInvalid {
+		return r, protocolError(ReasonBadSignature, "invalid signature prevents output")
+	}
+	return r, nil
+}
+
 // validateDeliveryTree is the writer gate for Directory/ZIP codecs: only an
 // exact representation with no invalid signature is written or accepted on
 // read-back. The returned History holds the target Version only; it is never
 // a history claim about ancestors.
 func validateDeliveryTree(ctx context.Context, source TreeReader, root RootInspection, l Limits, support CapabilitySupport) (History, error) {
-	r, err := readDelivery(ctx, source, root, l, support)
+	r, err := readExactDelivery(ctx, source, root, l, support)
 	if err != nil {
 		return History{}, err
-	}
-	payload, err := compareDeliveryPayload(ctx, source, r.d, l)
-	if err != nil {
-		return History{}, err
-	}
-	switch {
-	case payload.Integrity == IntegrityInvalid:
-		return History{}, protocolError(ReasonObjectHashMismatch, "delivered payload bytes disagree with the manifest")
-	case payload.Integrity == IntegrityUnavailable:
-		return History{}, protocolError(ReasonMissingObject, "delivered payload file is absent")
-	case payload.State != PayloadExact:
-		return History{}, protocolError(ReasonVersionPayloadMismatch, "delivered payload is not exactly the manifest")
-	}
-	versions, representations, err := verifyDeliveryAttestations(ctx, source, r, l, support, nil)
-	if err != nil {
-		return History{}, err
-	}
-	if versions.State == SignatureInvalid || representations.State == SignatureInvalid {
-		return History{}, protocolError(ReasonBadSignature, "invalid signature prevents output")
 	}
 	root.Package, root.HEAD = r.d.Package, r.d.HEAD
 	v, m := r.d.Version, r.d.Manifest
@@ -642,4 +679,130 @@ func validateDeliveryTree(ctx context.Context, source TreeReader, root RootInspe
 	}
 	sortContentRefs(h.Contents)
 	return h, nil
+}
+
+// VersionDeliveryIdentity is the unverified identity of a representation
+// artifact: what its representation.json and namespace file names claim.
+type VersionDeliveryIdentity struct {
+	RepresentationID     RepresentationID
+	RepresentationDigest ContentID
+	PackageID            PackageID
+	VersionID            VersionID
+	// VersionSignatureIDs are the descriptor's version_signature_ids.
+	VersionSignatureIDs []SignatureID
+	// RepresentationSignatureIDs are the sorted signatures/<id>.json names.
+	RepresentationSignatureIDs []SignatureID
+	Descriptor                 VersionDeliveryDescriptor
+}
+
+// InspectVersionDeliveryZIP preflights a ZIP artifact (PKG-CONTRACT-016/017
+// on every central/local record and path), requires the single-version
+// declarations in format.json and reads representation.json and the
+// representation signature file names. It recomputes the representation
+// digest from the descriptor but compares no payload, verifies no signature,
+// binding or attachment, and reads no payload byte. Use it to tell quickly
+// whether an artifact is the representation a Host record names (same
+// representation_id and representation_digest, PKG-VDELIV-062); acceptance
+// still needs VerifyVersionDelivery. A recognized input without the
+// declarations returns ErrNotVersionDelivery.
+func InspectVersionDeliveryZIP(ctx context.Context, archive ArchiveSource, l Limits) (VersionDeliveryIdentity, error) {
+	source, err := NewZIPSource(archive, l)
+	if err != nil {
+		return VersionDeliveryIdentity{}, err
+	}
+	return inspectDeliveryIdentity(ctx, source, l, true)
+}
+
+// inspectDeliveryIdentity reads one observation's representation identity.
+// declared additionally requires the single-version format declarations.
+func inspectDeliveryIdentity(ctx context.Context, source SnapshotSource, l Limits, declared bool) (out VersionDeliveryIdentity, err error) {
+	if err = l.Validate(); err != nil {
+		return out, err
+	}
+	if err = ctx.Err(); err != nil {
+		return out, err
+	}
+	if source == nil {
+		return out, schemaError("missing Version Delivery source")
+	}
+	snapshot, err := source.BeginSnapshot(ctx)
+	if err != nil {
+		if snapshot != nil {
+			err = errors.Join(err, snapshot.Close())
+		}
+		return out, err
+	}
+	if snapshot == nil {
+		return out, schemaError("missing Version Delivery observation")
+	}
+	defer func() {
+		err = errors.Join(err, snapshot.Close())
+		if err != nil {
+			out = VersionDeliveryIdentity{}
+		}
+	}()
+	var entries []TreeEntry
+	if declared {
+		root, err := readRoot(ctx, snapshot, l, VersionDeliverySupport())
+		if err != nil {
+			return out, err
+		}
+		if !root.delivery {
+			return out, ErrNotVersionDelivery
+		}
+		entries = root.Entries
+	} else {
+		raw, err := snapshot.List(ctx, l.MaxEntries)
+		if err != nil {
+			return out, err
+		}
+		if entries, err = PreflightTree(ctx, raw, l); err != nil {
+			return out, err
+		}
+	}
+	nodes := map[string]TreeEntry{}
+	for _, e := range entries {
+		nodes[e.Path] = e
+	}
+	path := deliveryDir + "/representation.json"
+	if e, ok := nodes[path]; !ok || e.Kind != "file" {
+		return out, invalidRepresentation("representation.json is absent")
+	}
+	b, err := readRootBytes(ctx, snapshot, nodes, path, l.MaxJSONBytes)
+	if err != nil {
+		return out, err
+	}
+	value, err := ReadProtocolJSON(ctx, bytes.NewReader(b), l)
+	if err == nil {
+		err = validateOptionalValue(ctx, value, l, 0)
+	}
+	if err == nil {
+		out.Descriptor, err = parseDeliveryDescriptor(value)
+	}
+	if err != nil {
+		return out, err
+	}
+	if out.RepresentationDigest, err = RepresentationDigest(ctx, out.Descriptor, l); err != nil {
+		return out, err
+	}
+	d := out.Descriptor
+	out.RepresentationID, out.PackageID, out.VersionID = d.RepresentationID, d.PackageID, d.VersionID
+	out.VersionSignatureIDs = slices.Clone(d.VersionSignatureIDs)
+	out.RepresentationSignatureIDs = []SignatureID{}
+	for _, e := range entries {
+		name, ok := strings.CutPrefix(e.Path, deliveryDir+"/signatures/")
+		if !ok {
+			continue
+		}
+		id, isJSON := strings.CutSuffix(name, ".json")
+		if e.Kind != "file" || !isJSON || !validUUID(id) {
+			if declared {
+				return out, invalidRepresentation("path outside the exact single-version tree")
+			}
+			continue
+		}
+		out.RepresentationSignatureIDs = append(out.RepresentationSignatureIDs, SignatureID(id))
+	}
+	slices.Sort(out.RepresentationSignatureIDs)
+	return out, snapshot.CheckStable(ctx)
 }

@@ -51,7 +51,8 @@
     "cloud_anchor",
     "package_witness",
     "delivery_receipt",
-    "lifecycle_witness"
+    "lifecycle_witness",
+    "version_delivery_receipt"
   ],
   "working_states": [
     "UNBORN",
@@ -117,7 +118,10 @@
     "INVALID_EVIDENCE",
     "VERSION_PAYLOAD_MISMATCH",
     "REPRESENTATION_BINDING_MISMATCH",
-    "INVALID_REPRESENTATION"
+    "INVALID_REPRESENTATION",
+    "INVALID_ATTACHMENT",
+    "RECEIPT_REPRESENTATION_MISMATCH",
+    "RECEIPT_ARTIFACT_MISMATCH"
   ],
   "committed_integrity": [
     "VALID",
@@ -151,6 +155,21 @@
     "VALID",
     "INVALID",
     "ABSENT",
+    "NOT_CHECKED"
+  ],
+  "attachment": [
+    "PRESENT_UNSIGNED",
+    "ABSENT",
+    "INVALID",
+    "NOT_CHECKED"
+  ],
+  "receipt": [
+    "VALID",
+    "INVALID"
+  ],
+  "receipt_match": [
+    "MATCH",
+    "MISMATCH",
     "NOT_CHECKED"
   ]
 }
