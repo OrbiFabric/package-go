@@ -44,35 +44,38 @@ func ArtifactDigestOf(ctx context.Context, r io.Reader, l Limits) (ContentID, in
 	return ContentID("sha256:" + hex.EncodeToString(h.Sum(nil))), n, nil
 }
 
-// archiveDigest hashes the raw bytes of one archive observation.
-func archiveDigest(ctx context.Context, source ArchiveSource, l Limits) (digest ContentID, size int64, err error) {
-	if source == nil {
-		return "", 0, schemaError("missing artifact archive")
-	}
-	archive, err := source.BeginArchive(ctx)
-	if err != nil {
-		if archive != nil {
-			err = errors.Join(err, archive.Close())
-		}
-		return "", 0, err
-	}
-	if archive == nil {
-		return "", 0, schemaError("missing artifact archive observation")
-	}
-	defer func() { err = errors.Join(err, archive.Close()) }()
-	size = archive.Size()
+// snapshotDigest hashes the raw bytes of one begun archive observation. The
+// caller owns the observation, including its final CheckStable and Close.
+func snapshotDigest(ctx context.Context, archive ArchiveSnapshot, l Limits) (ContentID, error) {
+	size := archive.Size()
 	if size < 0 {
-		return "", 0, schemaError("invalid artifact size")
+		return "", errors.New("packagego: archive observation reports a negative size")
 	}
 	if size > l.MaxTotalBytes {
-		return "", 0, protocolError(ReasonResourceLimit, "artifact exceeds the total byte policy")
+		return "", protocolError(ReasonResourceLimit, "artifact exceeds the total byte policy")
 	}
 	digest, n, err := ArtifactDigestOf(ctx, io.NewSectionReader(zipContextReaderAt{ctx, archive}, 0, size), l)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
 	if n != size {
-		return "", 0, ErrUnstableWorkingTree
+		return "", ErrUnstableWorkingTree
 	}
-	return digest, size, archive.CheckStable(ctx)
+	return digest, nil
 }
+
+// heldArchive lends one begun archive observation to NewZIPSource, so that a
+// raw-byte digest and the tree read from it describe the same bytes. Closing
+// the lent observation leaves it open for its owner.
+type heldArchive struct{ archive ArchiveSnapshot }
+
+func (h heldArchive) BeginArchive(ctx context.Context) (ArchiveSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return lentArchive{h.archive}, nil
+}
+
+type lentArchive struct{ ArchiveSnapshot }
+
+func (lentArchive) Close() error { return nil }

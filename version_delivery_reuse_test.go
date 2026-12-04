@@ -339,26 +339,31 @@ func TestPlanVersionDeliverySenderProfile(t *testing.T) {
 		_, err := pkg.PlanVersionDelivery(ctx, scopedVersionSource(t, "vd-single-version-v3"), pkg.VersionDeliveryRequest{VersionID: vdV3, Attachment: &pkg.VersionDeliveryAttachmentFacts{SenderProfile: &p}, At: vdCreatedAt, Entropy: vdEntropy(), HostCommitted: true}, l, pkg.CompleteSupport())
 		return err
 	}
-	for _, address := range []string{"https://example.test", "https://example.test/", "https://example.test/p/a@b", "https://例え.test/路径"} {
+	// U+0085 is outside the ECMA-262 \s class of the schema pattern.
+	for _, address := range []string{"https://example.test", "https://example.test/", "https://example.test/p/a@b", "https://例え.test/路径", "https://example.test/p\u0085q"} {
 		if err := plan(pkg.SenderProfile{ProfileID: id, Address: address, VersionName: strings.Repeat("名", 64)}); err != nil {
 			t.Fatal(address, err)
 		}
 	}
 	for name, p := range map[string]pkg.SenderProfile{
-		"http":         {ProfileID: id, Address: "http://example.test/p", VersionName: "v"},
-		"upper scheme": {ProfileID: id, Address: "HTTPS://example.test/p", VersionName: "v"},
-		"userinfo":     {ProfileID: id, Address: "https://user@example.test/p", VersionName: "v"},
-		"query":        {ProfileID: id, Address: "https://example.test/p?q", VersionName: "v"},
-		"fragment":     {ProfileID: id, Address: "https://example.test/p#f", VersionName: "v"},
-		"space":        {ProfileID: id, Address: "https://example.test/p q", VersionName: "v"},
-		"nbsp":         {ProfileID: id, Address: "https://example.test/p q", VersionName: "v"},
-		"backslash":    {ProfileID: id, Address: "https://example.test\\p", VersionName: "v"},
-		"no host":      {ProfileID: id, Address: "https:///p", VersionName: "v"},
-		"too long":     {ProfileID: id, Address: "https://example.test/" + strings.Repeat("a", 2028), VersionName: "v"},
-		"no name":      {ProfileID: id, Address: "https://example.test/p"},
-		"long name":    {ProfileID: id, Address: "https://example.test/p", VersionName: strings.Repeat("名", 65)},
-		"not UUIDv7":   {ProfileID: "00000000-0000-4000-8000-000000000000", Address: "https://example.test/p", VersionName: "v"},
-		"missing id":   {Address: "https://example.test/p", VersionName: "v"},
+		"http":           {ProfileID: id, Address: "http://example.test/p", VersionName: "v"},
+		"upper scheme":   {ProfileID: id, Address: "HTTPS://example.test/p", VersionName: "v"},
+		"userinfo":       {ProfileID: id, Address: "https://user@example.test/p", VersionName: "v"},
+		"query":          {ProfileID: id, Address: "https://example.test/p?q", VersionName: "v"},
+		"fragment":       {ProfileID: id, Address: "https://example.test/p#f", VersionName: "v"},
+		"space":          {ProfileID: id, Address: "https://example.test/p q", VersionName: "v"},
+		"nbsp":           {ProfileID: id, Address: "https://example.test/p\u00a0q", VersionName: "v"},
+		"ideographic":    {ProfileID: id, Address: "https://example.test/p\u3000q", VersionName: "v"},
+		"line separator": {ProfileID: id, Address: "https://example.test/p\u2028q", VersionName: "v"},
+		"BOM":            {ProfileID: id, Address: "https://example.test/p\ufeffq", VersionName: "v"},
+		"vertical tab":   {ProfileID: id, Address: "https://exa\vmple.test/p", VersionName: "v"},
+		"backslash":      {ProfileID: id, Address: "https://example.test\\p", VersionName: "v"},
+		"no host":        {ProfileID: id, Address: "https:///p", VersionName: "v"},
+		"too long":       {ProfileID: id, Address: "https://example.test/" + strings.Repeat("a", 2028), VersionName: "v"},
+		"no name":        {ProfileID: id, Address: "https://example.test/p"},
+		"long name":      {ProfileID: id, Address: "https://example.test/p", VersionName: strings.Repeat("名", 65)},
+		"not UUIDv7":     {ProfileID: "00000000-0000-4000-8000-000000000000", Address: "https://example.test/p", VersionName: "v"},
+		"missing id":     {Address: "https://example.test/p", VersionName: "v"},
 	} {
 		t.Run(name, func(t *testing.T) { requireCode(t, plan(p), pkg.ReasonInvalidSchema) })
 	}

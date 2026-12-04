@@ -252,9 +252,13 @@ func (r VersionDeliveryReceiptResult) MatchesArtifact() bool {
 // receipts of several recipients share both digests with different
 // recipient_ref. Issuer trust is reported in Identity only.
 //
+// The digest and the representation of an Archive come from one archive
+// observation, stable until both are read. A held artifact refused by resource
+// policy is not safely readable: MISMATCH (both results when its raw bytes
+// cannot be hashed) with the mismatch reasons and RESOURCE_LIMIT, never MATCH.
 // Errors are returned only for cancellation, Host I/O, instability, invalid
-// arguments and resource policy (RESOURCE_LIMIT); results of a returned error
-// must not be used.
+// arguments and an envelope beyond resource policy (RESOURCE_LIMIT); results
+// of a returned error must not be used.
 func VerifyVersionDeliveryReceipt(ctx context.Context, envelope io.Reader, artifact *VersionDeliveryReceiptArtifact, l Limits, trust TrustPolicy) (out VersionDeliveryReceiptVerification, err error) {
 	out = VersionDeliveryReceiptVerification{Result: VersionDeliveryReceiptResult{Receipt: ReceiptInvalid, ReceiptRepresentation: ReceiptMatchNotChecked, ReceiptArtifact: ReceiptMatchNotChecked, ReasonCodes: []ReasonCode{}}, Identity: IdentityUnknown}
 	if err = l.Validate(); err != nil {
@@ -415,42 +419,87 @@ func base64URLPattern(s string, n int) bool {
 }
 
 // compareReceiptArtifact fills the two artifact comparisons of a VALID receipt.
-func compareReceiptArtifact(ctx context.Context, s EvidenceSubject, artifact VersionDeliveryReceiptArtifact, l Limits, out *VersionDeliveryReceiptVerification) error {
+func compareReceiptArtifact(ctx context.Context, s EvidenceSubject, artifact VersionDeliveryReceiptArtifact, l Limits, out *VersionDeliveryReceiptVerification) (err error) {
 	tree, digest := artifact.Tree, artifact.Digest
+	// unreadable is a protocol failure of the held raw bytes themselves.
+	var unreadable error
 	if artifact.Archive != nil {
-		computed, _, err := archiveDigest(ctx, artifact.Archive, l)
+		// One observation serves both the raw-byte digest and the
+		// representation, so both results describe the same bytes.
+		var archive ArchiveSnapshot
+		archive, err = artifact.Archive.BeginArchive(ctx)
 		if err != nil {
+			if archive != nil {
+				err = errors.Join(err, archive.Close())
+			}
 			return err
 		}
-		digest = &computed
-		if tree, err = NewZIPSource(artifact.Archive, l); err != nil {
+		if archive == nil {
+			return schemaError("missing artifact archive observation")
+		}
+		defer func() {
+			if err == nil {
+				err = archive.CheckStable(ctx)
+			}
+			err = errors.Join(err, archive.Close())
+		}()
+		computed, digestErr := snapshotDigest(ctx, archive, l)
+		switch {
+		case digestErr == nil:
+			digest = &computed
+		case artifactUnreadable(ctx, digestErr):
+			unreadable = digestErr
+		default:
+			return digestErr
+		}
+		if tree, err = NewZIPSource(heldArchive{archive}, l); err != nil {
 			return err
 		}
 	}
 	out.Result.ReceiptRepresentation = ReceiptMismatch
-	identity, err := inspectDeliveryIdentity(ctx, tree, l, false)
-	if err != nil {
-		var p *ProtocolError
-		if !errors.As(err, &p) || p.Code == ReasonResourceLimit || ctx.Err() != nil {
+	readErr := unreadable
+	if readErr == nil {
+		var identity VersionDeliveryIdentity
+		identity, readErr = inspectDeliveryIdentity(ctx, tree, l, false)
+		switch {
+		case readErr == nil:
+			out.Artifact = &identity
+			if identity.RepresentationDigest == s.RepresentationDigest && identity.RepresentationID == s.RepresentationID && identity.PackageID == s.PackageID && identity.VersionID == s.VersionID {
+				out.Result.ReceiptRepresentation = ReceiptMatch
+			}
+		case !artifactUnreadable(ctx, readErr):
 			out.Result.ReceiptRepresentation = ReceiptMatchNotChecked
-			return err
-		}
-	} else {
-		out.Artifact = &identity
-		if identity.RepresentationDigest == s.RepresentationDigest && identity.RepresentationID == s.RepresentationID && identity.PackageID == s.PackageID && identity.VersionID == s.VersionID {
-			out.Result.ReceiptRepresentation = ReceiptMatch
+			return readErr
 		}
 	}
 	if out.Result.ReceiptRepresentation == ReceiptMismatch {
 		out.Result.ReasonCodes = append(out.Result.ReasonCodes, ReasonReceiptRepresentationMismatch)
 	}
-	if digest != nil {
+	switch {
+	case digest != nil:
 		out.ArtifactDigest = digest
 		out.Result.ReceiptArtifact = ReceiptMatch
 		if *digest != s.ArtifactDigest {
 			out.Result.ReceiptArtifact = ReceiptMismatch
 			out.Result.ReasonCodes = append(out.Result.ReasonCodes, ReasonReceiptArtifactMismatch)
 		}
+	case unreadable != nil:
+		// Raw bytes were held but could not be hashed within policy.
+		out.Result.ReceiptArtifact = ReceiptMismatch
+		out.Result.ReasonCodes = append(out.Result.ReasonCodes, ReasonReceiptArtifactMismatch)
+	}
+	var p *ProtocolError
+	if errors.As(readErr, &p) && p.Code == ReasonResourceLimit {
+		// The artifact was refused by resource policy, not shown to differ.
+		out.Result.ReasonCodes = append(out.Result.ReasonCodes, ReasonResourceLimit)
 	}
 	return nil
+}
+
+// artifactUnreadable reports a held artifact that cannot be read safely
+// (PKG-CONTRACT-016/017, including resource policy): a protocol failure of
+// its bytes, not cancellation, Host I/O or instability.
+func artifactUnreadable(ctx context.Context, err error) bool {
+	var p *ProtocolError
+	return ctx.Err() == nil && errors.As(err, &p)
 }

@@ -219,9 +219,15 @@ func validProfileAddress(s string) bool {
 	return true
 }
 
-// profileSpace covers the whitespace of ECMA-262 and Go regular expression
-// \s classes, so no whitespace variant passes.
-func profileSpace(r rune) bool { return unicode.IsSpace(r) || r == 0xfeff }
+// profileSpace is exactly the ECMA-262 \s class (WhiteSpace and
+// LineTerminator) that the schema pattern uses.
+func profileSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', 0x2028, 0x2029, 0xfeff:
+		return true
+	}
+	return unicode.Is(unicode.Zs, r)
+}
 
 func parseSenderProfile(v any) (SenderProfile, error) {
 	m, err := closedObject(v, "profile_id", "address", "version_name")

@@ -284,10 +284,37 @@ func TestVersionDeliveryReceiptArtifactInputs(t *testing.T) {
 	if _, err := pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: zipBytes, beginError: hostFailure}}, l, nil); !errors.Is(err, hostFailure) {
 		t.Fatal(err)
 	}
+	// An artifact refused by resource policy cannot be read safely: MISMATCH
+	// (PKG-VDELIV-066) with RESOURCE_LIMIT, never an error and never MATCH.
 	small := l
 	small.MaxTotalBytes = int64(len(zipBytes) - 1)
-	_, err = pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: zipBytes}}, small, nil)
-	requireCode(t, err, pkg.ReasonResourceLimit)
+	got, err = pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: zipBytes}}, small, nil)
+	if err != nil || got.Result.Receipt != pkg.ReceiptValid || got.Result.ReceiptRepresentation != pkg.ReceiptMismatch || got.Result.ReceiptArtifact != pkg.ReceiptMismatch || got.ArtifactDigest != nil || got.Artifact != nil || !slices.Equal(got.Result.ReasonCodes, []pkg.ReasonCode{pkg.ReasonReceiptRepresentationMismatch, pkg.ReasonReceiptArtifactMismatch, pkg.ReasonResourceLimit}) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	few := l
+	few.MaxEntries = 20 // below the 23 artifact entries, above the envelope collections
+	got, err = pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: zipBytes}}, few, nil)
+	if err != nil || got.Result.ReceiptRepresentation != pkg.ReceiptMismatch || got.Result.ReceiptArtifact != pkg.ReceiptMatch || !slices.Equal(got.Result.ReasonCodes, []pkg.ReasonCode{pkg.ReasonReceiptRepresentationMismatch, pkg.ReasonResourceLimit}) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if got, err = pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Tree: zipSource(t, zipBytes, few)}, few, nil); err != nil || got.Result.ReceiptRepresentation != pkg.ReceiptMismatch || got.Result.ReceiptArtifact != pkg.ReceiptMatchNotChecked {
+		t.Fatalf("%+v %v", got, err)
+	}
+	// The digest and the representation come from one archive observation,
+	// which must stay stable until both are read.
+	once := &testArchiveSource{data: zipBytes}
+	if got = verify(&pkg.VersionDeliveryReceiptArtifact{Archive: once}); !got.Result.MatchesArtifact() || once.begins != 1 || once.closes != 1 || once.checks == 0 {
+		t.Fatalf("%+v begins=%d closes=%d checks=%d", got.Result, once.begins, once.closes, once.checks)
+	}
+	_, err = pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: zipBytes, checkError: pkg.ErrUnstableWorkingTree}}, l, nil)
+	if !errors.Is(err, pkg.ErrUnstableWorkingTree) {
+		t.Fatal(err)
+	}
+	readFailure := errors.New("artifact read failed")
+	if _, err = pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(raw), &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: zipBytes, readError: readFailure}}, l, nil); !errors.Is(err, readFailure) {
+		t.Fatal(err)
+	}
 	// Malformed envelope bytes are an INVALID receipt.
 	for name, b := range map[string][]byte{"not JSON": []byte("{"), "array": []byte("[]"), "empty object": []byte("{}")} {
 		got, err := pkg.VerifyVersionDeliveryReceipt(ctx, bytes.NewReader(b), nil, l, nil)

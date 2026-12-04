@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	pkg "github.com/orbifabric/package-go"
 	"github.com/orbifabric/package-go/conformance"
@@ -390,5 +391,49 @@ func TestVersionDeliveryReceiptVerifierConformance(t *testing.T) {
 	t.Logf("Version Delivery Receipt Verifier: %d/%d fixtures pass (spec %s)", passed, ran, conformance.VersionDeliverySpecCommit)
 	if ran != 10 {
 		t.Fatal("unexpected receipt inventory", ran)
+	}
+}
+
+// conformance.Assets() is the whole machine tree of SpecCommit: every
+// manifest fixture resolves, shared files are identical and directories
+// merge both snapshots.
+func TestConformanceAssetsAreTheWholeTree(t *testing.T) {
+	if conformance.SpecCommit != conformance.VersionDeliverySpecCommit {
+		t.Fatal("snapshots at different commits")
+	}
+	if err := conformance.VerifyAssets(); err != nil {
+		t.Fatal(err)
+	}
+	all := conformance.Assets()
+	files := 0
+	if err := fs.WalkDir(all, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if p != "LICENSE" && p != "NOTICE" {
+			files++
+		}
+		b, err := fs.ReadFile(all, p)
+		if err != nil {
+			return err
+		}
+		if vd, err := fs.ReadFile(conformance.VersionDeliveryAssets(), p); err == nil && !bytes.Equal(vd, b) {
+			t.Fatal("shared file differs", p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if files != 127 {
+		t.Fatal("machine files", files)
+	}
+	m := readVDManifest(t)
+	for _, row := range m.Fixtures {
+		if _, err := fs.Stat(all, "fixtures/"+row.ID+".json"); err != nil {
+			t.Fatal(row.ID, err)
+		}
+	}
+	if err := fstest.TestFS(all, "conformance/manifest.v2.json", "fixtures/minimal-valid.json", "fixtures/vd-receipt-valid.json", "schemas/version-delivery-receipt-subject.v1.schema.json", "vectors/version-delivery.v1.json"); err != nil {
+		t.Fatal(err)
 	}
 }
