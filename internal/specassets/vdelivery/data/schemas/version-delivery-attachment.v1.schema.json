@@ -15,6 +15,10 @@
       "format": "date-time",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{6}\\+00:00(?![\\s\\S])"
     },
+    "delivery_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
     "title": {
       "type": "string"
     },
@@ -26,6 +30,31 @@
     },
     "purpose": {
       "type": "string"
+    },
+    "sender_profile": {
+      "type": "object",
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[^\\s/?#@\\\\]+(/[^\\s?#\\\\]*)?(?![\\s\\S])"
+        },
+        "version_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "profile_id",
+        "address",
+        "version_name"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

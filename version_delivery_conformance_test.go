@@ -2,18 +2,29 @@
 package packagego_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io/fs"
 	"slices"
+	"strings"
 	"testing"
 
 	pkg "github.com/orbifabric/package-go"
 	"github.com/orbifabric/package-go/conformance"
 )
 
-const vdLevel = "Version Delivery Verifier"
+const (
+	vdLevel      = "Version Delivery Verifier"
+	receiptLevel = "Version Delivery Receipt Verifier"
+)
+
+// isBaseSuiteFixture: the shared manifest lists every fixture of the pinned
+// commit; vd-* fixtures are embedded only in the Version Delivery snapshot.
+func isBaseSuiteFixture(id string) bool { return !strings.HasPrefix(id, "vd-") }
+
+func isVersionDeliveryLevel(level string) bool { return level == vdLevel || level == receiptLevel }
 
 type vdManifest struct {
 	Levels   []string `json:"levels"`
@@ -21,6 +32,7 @@ type vdManifest struct {
 		ID        string   `json:"id"`
 		Levels    []string `json:"levels"`
 		SHA256    string   `json:"sha256"`
+		Runs      int      `json:"runs"`
 		TrustPins []struct {
 			Purpose     string `json:"purpose"`
 			Fingerprint string `json:"fingerprint"`
@@ -39,6 +51,12 @@ type vdFixtureFile struct {
 		Entries []struct {
 			Path, Kind string
 			Bytes      string `json:"bytes_base64"`
+		}
+		// Receipt cases (input kind version_delivery_receipt).
+		Envelope string `json:"envelope_base64"`
+		Artifact *struct {
+			Kind  string
+			Bytes string `json:"bytes_base64"`
 		}
 	}
 	Expected json.RawMessage
@@ -168,8 +186,10 @@ func formatRequiresDelivery(t *testing.T, id string) bool {
 }
 
 // TestVersionDeliveryVerifierConformance runs every fixture of the Version
-// Delivery Verifier level of package-spec d6210ea with a delivery-capable
-// Verifier and requires the exact expected result.
+// Delivery Verifier level of the pinned package-spec with a delivery-capable
+// Verifier and requires the exact expected result. A case with runs=N is
+// verified N times from the same bytes with identical results and artifact
+// digests (runs_policy).
 func TestVersionDeliveryVerifierConformance(t *testing.T) {
 	m := readVDManifest(t)
 	if !slices.Contains(m.Levels, vdLevel) || conformance.VersionDeliverySpecCommit != pkg.VersionDeliverySpecCommit {
@@ -201,20 +221,37 @@ func TestVersionDeliveryVerifierConformance(t *testing.T) {
 			if err != nil || string(pkg.ContentIDForBytes(b)) != row.SHA256 {
 				t.Fatal("fixture bytes differ from the manifest row", err)
 			}
-			source := vdSource(t, row.ID)
-			got, err := pkg.Verify(context.Background(), source, conformancePolicy(), pkg.VerificationOptions{Support: pkg.VersionDeliverySupport(), Trust: trust})
-			b, _ = json.Marshal(got.Result)
-			t.Logf("authority=%s actual=%s error=%v", conformance.VersionDeliverySpecCommit, b, err)
 			f := readVDFixture(t, row.ID)
-			compareExact(t, got.Result, f.Expected)
-			if got.Result.Structure == pkg.StructureValid && err != nil {
-				t.Fatal(err)
-			}
-			if got.Result.Representation == pkg.RepresentationSingleVersion && got.Result.HistoryCompleteness == pkg.HistoryFull {
-				t.Fatal("single version reported FULL")
-			}
-			if s, ok := source.(*memorySource); ok && s.closes != 1 {
-				t.Fatal("owning observation must close once", s.closes)
+			var first []byte
+			var firstDigest pkg.ContentID
+			for run := 0; run < max(1, row.Runs); run++ {
+				source := vdSource(t, row.ID)
+				got, err := pkg.Verify(context.Background(), source, conformancePolicy(), pkg.VerificationOptions{Support: pkg.VersionDeliverySupport(), Trust: trust})
+				b, _ = json.Marshal(got.Result)
+				t.Logf("authority=%s run=%d actual=%s error=%v", conformance.VersionDeliverySpecCommit, run+1, b, err)
+				compareExact(t, got.Result, f.Expected)
+				if got.Result.Structure == pkg.StructureValid && err != nil {
+					t.Fatal(err)
+				}
+				if got.Result.Representation == pkg.RepresentationSingleVersion && got.Result.HistoryCompleteness == pkg.HistoryFull {
+					t.Fatal("single version reported FULL")
+				}
+				if s, ok := source.(*memorySource); ok && s.closes != 1 {
+					t.Fatal("owning observation must close once", s.closes)
+				}
+				// runs_policy: every run gives the same result and artifact digest.
+				var digest pkg.ContentID
+				if f.Input.Kind == "zip" {
+					raw, _ := base64.StdEncoding.DecodeString(f.Input.Bytes)
+					if digest, _, err = pkg.ArtifactDigestOf(context.Background(), bytes.NewReader(raw), conformancePolicy()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if run == 0 {
+					first, firstDigest = b, digest
+				} else if !bytes.Equal(first, b) || digest != firstDigest {
+					t.Fatalf("run %d differs: %s %s / %s %s", run+1, b, digest, first, firstDigest)
+				}
 			}
 		})
 		if ok {
@@ -222,7 +259,7 @@ func TestVersionDeliveryVerifierConformance(t *testing.T) {
 		}
 	}
 	t.Logf("Version Delivery Verifier: %d/%d fixtures pass (spec %s)", passed, ran, conformance.VersionDeliverySpecCommit)
-	if ran != 39 {
+	if ran != 44 {
 		t.Fatal("unexpected Version Delivery inventory", ran)
 	}
 }
@@ -243,7 +280,7 @@ func TestVersionDeliveryCapabilityFallback(t *testing.T) {
 		t.Run(row.ID, func(t *testing.T) {
 			got, err := pkg.Verify(context.Background(), vdSource(t, row.ID), conformancePolicy(), pkg.VerificationOptions{Support: pkg.CompleteSupport()})
 			// A legacy Verifier reports none of the chapter 12 dimensions.
-			if got.Result.Representation != pkg.RepresentationNotChecked || got.Result.VersionPayload != pkg.PayloadNotChecked || got.Result.RepresentationSignature != pkg.SignatureNotChecked || got.Result.RepresentationIdentity != pkg.IdentityUnknown || got.Result.SealedContext != pkg.SealedContextNotChecked {
+			if got.Result.Representation != pkg.RepresentationNotChecked || got.Result.VersionPayload != pkg.PayloadNotChecked || got.Result.RepresentationSignature != pkg.SignatureNotChecked || got.Result.RepresentationIdentity != pkg.IdentityUnknown || got.Result.SealedContext != pkg.SealedContextNotChecked || got.Result.Attachment != pkg.AttachmentNotChecked {
 				t.Fatalf("legacy Verifier reported delivery dimensions: %+v", got.Result)
 			}
 			f := readVDFixture(t, row.ID)
@@ -262,7 +299,7 @@ func TestVersionDeliveryCapabilityFallback(t *testing.T) {
 				// Legacy levels: the base dimensions of the fixture apply.
 				var want map[string]json.RawMessage
 				_ = json.Unmarshal(f.Expected, &want)
-				for _, k := range []string{"representation", "version_payload", "representation_signature", "representation_identity", "sealed_context"} {
+				for _, k := range []string{"representation", "version_payload", "representation_signature", "representation_identity", "sealed_context", "attachment"} {
 					delete(want, k)
 				}
 				b, _ := json.Marshal(want)
@@ -274,4 +311,84 @@ func TestVersionDeliveryCapabilityFallback(t *testing.T) {
 		t.Fatal("no capability fallback case ran")
 	}
 	t.Logf("capability fallback: %d representations fail closed with UNKNOWN_REQUIRED_CAPABILITY", fellBack)
+}
+
+// TestVersionDeliveryReceiptVerifierConformance runs every fixture of the
+// Version Delivery Receipt Verifier level: one evidence-envelope.v1 as raw
+// bytes and, optionally, the ZIP artifact it is checked against. Results and
+// reason codes must equal the fixture exactly (receipt_policy).
+func TestVersionDeliveryReceiptVerifierConformance(t *testing.T) {
+	m := readVDManifest(t)
+	if !slices.Contains(m.Levels, receiptLevel) {
+		t.Fatal("Version Delivery Receipt authority", m.Levels)
+	}
+	ran, passed := 0, 0
+	for _, row := range m.Fixtures {
+		if !slices.Contains(row.Levels, receiptLevel) {
+			continue
+		}
+		ran++
+		ok := t.Run(row.ID, func(t *testing.T) {
+			b, err := fs.ReadFile(conformance.VersionDeliveryAssets(), "fixtures/"+row.ID+".json")
+			if err != nil || string(pkg.ContentIDForBytes(b)) != row.SHA256 {
+				t.Fatal("fixture bytes differ from the manifest row", err)
+			}
+			f := readVDFixture(t, row.ID)
+			if f.Input.Kind != "version_delivery_receipt" {
+				t.Fatal("receipt input kind", f.Input.Kind)
+			}
+			envelope, err := base64.StdEncoding.DecodeString(f.Input.Envelope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var artifact *pkg.VersionDeliveryReceiptArtifact
+			if f.Input.Artifact != nil {
+				raw, err := base64.StdEncoding.DecodeString(f.Input.Artifact.Bytes)
+				if err != nil || f.Input.Artifact.Kind != "zip" {
+					t.Fatal("receipt artifact", f.Input.Artifact.Kind, err)
+				}
+				artifact = &pkg.VersionDeliveryReceiptArtifact{Archive: &testArchiveSource{data: raw}}
+			}
+			got, err := pkg.VerifyVersionDeliveryReceipt(context.Background(), bytes.NewReader(envelope), artifact, conformancePolicy(), nil)
+			actual, _ := json.Marshal(got.Result)
+			t.Logf("authority=%s actual=%s error=%v", conformance.VersionDeliverySpecCommit, actual, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want, have map[string]any
+			_ = json.Unmarshal(f.Expected, &want)
+			_ = json.Unmarshal(actual, &have)
+			for k, w := range want {
+				if k == "reason_codes" {
+					continue
+				}
+				if have[k] != w {
+					t.Errorf("%s=%v want %v", k, have[k], w)
+				}
+			}
+			var e struct {
+				ReasonCodes []pkg.ReasonCode `json:"reason_codes"`
+			}
+			_ = json.Unmarshal(f.Expected, &e)
+			g := slices.Clone(got.Result.ReasonCodes)
+			slices.Sort(g)
+			slices.Sort(e.ReasonCodes)
+			if !slices.Equal(g, e.ReasonCodes) {
+				t.Errorf("reason_codes=%v want exactly %v", g, e.ReasonCodes)
+			}
+			if got.Result.MatchesArtifact() != (got.Result.Receipt == pkg.ReceiptValid && got.Result.ReceiptRepresentation == pkg.ReceiptMatch && got.Result.ReceiptArtifact == pkg.ReceiptMatch) {
+				t.Fatal("MatchesArtifact")
+			}
+			if (got.Result.Receipt == pkg.ReceiptValid) != (got.Identity == pkg.IdentityUntrusted) {
+				t.Fatal("receipt issuer must stay UNTRUSTED without a Host rule and UNKNOWN when INVALID", got.Identity)
+			}
+		})
+		if ok {
+			passed++
+		}
+	}
+	t.Logf("Version Delivery Receipt Verifier: %d/%d fixtures pass (spec %s)", passed, ran, conformance.VersionDeliverySpecCommit)
+	if ran != 10 {
+		t.Fatal("unexpected receipt inventory", ran)
+	}
 }

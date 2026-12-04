@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"io"
 	"slices"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -23,7 +25,7 @@ const (
 	VersionDeliverySignatureDomain  = "orbifabric.package.version-delivery-signature.v1"
 	VersionDeliveryAttachmentSchema = "orbifabric.package.version-delivery-attachment.v1"
 	// VersionDeliverySpecCommit is the package-spec commit implemented here.
-	VersionDeliverySpecCommit = "d6210ea230a629d550eab3ab741593c5645463b8"
+	VersionDeliverySpecCommit = "b5345575d66b5eba116a8ef0733aab9b53d550c5"
 
 	deliveryScope   = "single_version"
 	deliveryCarrier = "root_payload"
@@ -88,6 +90,7 @@ func checkDeliveryDeclaration(m map[string]any) error {
 type RepresentationID UUID
 
 // VersionDeliveryDescriptor is representation.json (version-delivery.v1).
+// attachment.json is not an input of the descriptor (PKG-VDELIV-031).
 type VersionDeliveryDescriptor struct {
 	Schema               string
 	RepresentationID     RepresentationID
@@ -99,7 +102,6 @@ type VersionDeliveryDescriptor struct {
 	ContentCommitment    ContentID
 	PayloadCarrier       string
 	VersionSignatureIDs  []SignatureID
-	AttachmentDigest     *ContentID
 	CreatedAt            string
 }
 
@@ -108,19 +110,15 @@ func (d VersionDeliveryDescriptor) value() map[string]any {
 	for _, id := range d.VersionSignatureIDs {
 		ids = append(ids, string(id))
 	}
-	var attachment any
-	if d.AttachmentDigest != nil {
-		attachment = string(*d.AttachmentDigest)
-	}
 	return map[string]any{"schema": d.Schema, "representation_id": string(d.RepresentationID), "scope": d.Scope,
 		"package_id": string(d.PackageID), "package_version_id": string(d.VersionID),
 		"version_subject_digest": string(d.VersionSubjectDigest), "manifest_digest": string(d.ManifestDigest),
 		"content_commitment": string(d.ContentCommitment), "payload_carrier": d.PayloadCarrier,
-		"version_signature_ids": ids, "attachment_digest": attachment, "created_at": d.CreatedAt}
+		"version_signature_ids": ids, "created_at": d.CreatedAt}
 }
 
 func parseDeliveryDescriptor(v any) (VersionDeliveryDescriptor, error) {
-	m, err := closedObject(v, "schema", "representation_id", "scope", "package_id", "package_version_id", "version_subject_digest", "manifest_digest", "content_commitment", "payload_carrier", "version_signature_ids", "attachment_digest", "created_at")
+	m, err := closedObject(v, "schema", "representation_id", "scope", "package_id", "package_version_id", "version_subject_digest", "manifest_digest", "content_commitment", "payload_carrier", "version_signature_ids", "created_at")
 	if err != nil {
 		return VersionDeliveryDescriptor{}, err
 	}
@@ -157,14 +155,6 @@ func parseDeliveryDescriptor(v any) (VersionDeliveryDescriptor, error) {
 		}
 		d.VersionSignatureIDs = append(d.VersionSignatureIDs, SignatureID(s))
 	}
-	if raw := m["attachment_digest"]; raw != nil {
-		s, ok := raw.(string)
-		if !ok || ContentID(s).Validate() != nil {
-			return d, schemaError("invalid attachment_digest")
-		}
-		id := ContentID(s)
-		d.AttachmentDigest = &id
-	}
 	return d, nil
 }
 
@@ -184,16 +174,93 @@ func RepresentationDigest(ctx context.Context, d VersionDeliveryDescriptor, l Li
 	return domainDigest(VersionDeliveryDomain, b), nil
 }
 
-// VersionDeliveryAttachment is the optional attachment.json. It is delivery
-// material bound only by attachment_digest, never part of the frozen Version.
+// SenderProfile references the sender's public profile without copying it
+// (PKG-VDELIV-040, PKG-DELIVERY-010). It is unsigned display material: a Host
+// must not present it as the sender's identity until it matches the Host's own
+// records.
+type SenderProfile struct {
+	// ProfileID is the profile's stable UUIDv7 identity.
+	ProfileID UUID `json:"profile_id"`
+	// Address is the profile's absolute https address without userinfo,
+	// query or fragment (at most 2048 characters).
+	Address string `json:"address"`
+	// VersionName is the Host's 1-64 character name of the referenced
+	// profile version.
+	VersionName string `json:"version_name"`
+}
+
+func (p SenderProfile) value() map[string]any {
+	return map[string]any{"profile_id": string(p.ProfileID), "address": p.Address, "version_name": p.VersionName}
+}
+
+// validProfileAddress is the schema pattern
+// ^https://[^\s/?#@\\]+(/[^\s?#\\]*)?$ with maxLength 2048.
+func validProfileAddress(s string) bool {
+	rest, ok := strings.CutPrefix(s, "https://")
+	if !ok || utf8.RuneCountInString(s) > 2048 {
+		return false
+	}
+	host, path, hasPath := strings.Cut(rest, "/")
+	if host == "" {
+		return false
+	}
+	for _, r := range host {
+		if profileSpace(r) || strings.ContainsRune("/?#@\\", r) {
+			return false
+		}
+	}
+	if hasPath {
+		for _, r := range path {
+			if profileSpace(r) || strings.ContainsRune("?#\\", r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// profileSpace covers the whitespace of ECMA-262 and Go regular expression
+// \s classes, so no whitespace variant passes.
+func profileSpace(r rune) bool { return unicode.IsSpace(r) || r == 0xfeff }
+
+func parseSenderProfile(v any) (SenderProfile, error) {
+	m, err := closedObject(v, "profile_id", "address", "version_name")
+	if err != nil {
+		return SenderProfile{}, err
+	}
+	for _, k := range []string{"profile_id", "address", "version_name"} {
+		if s, ok := m[k].(string); !ok || !utf8.ValidString(s) {
+			return SenderProfile{}, schemaError("sender_profile field must be text")
+		}
+	}
+	p := SenderProfile{ProfileID: UUID(asString(m["profile_id"])), Address: asString(m["address"]), VersionName: asString(m["version_name"])}
+	if err = p.ProfileID.Validate(); err != nil {
+		return p, err
+	}
+	if !validProfileAddress(p.Address) {
+		return p, schemaError("sender_profile address must be an absolute https address without userinfo, query or fragment")
+	}
+	if n := utf8.RuneCountInString(p.VersionName); n < 1 || n > 64 {
+		return p, schemaError("sender_profile version_name must have 1-64 characters")
+	}
+	return p, nil
+}
+
+// VersionDeliveryAttachment is the optional attachment.json: unsigned
+// delivery material (PKG-VDELIV-040). It is not an input of the descriptor,
+// not covered by any signature and never part of the frozen Version; anyone
+// holding the artifact can add, change or remove it.
 type VersionDeliveryAttachment struct {
-	Schema         string
-	AttachmentID   UUID
-	CreatedAt      string
+	Schema       string
+	AttachmentID UUID
+	CreatedAt    string
+	// DeliveryID is the Host's delivery record identity (offline deliveries).
+	DeliveryID     *DeliveryID
 	Title          *string
 	Message        *string
 	RecipientLabel *string
 	Purpose        *string
+	SenderProfile  *SenderProfile
 }
 
 func (a VersionDeliveryAttachment) value() map[string]any {
@@ -203,11 +270,17 @@ func (a VersionDeliveryAttachment) value() map[string]any {
 			m[k] = *v
 		}
 	}
+	if a.DeliveryID != nil {
+		m["delivery_id"] = string(*a.DeliveryID)
+	}
+	if a.SenderProfile != nil {
+		m["sender_profile"] = a.SenderProfile.value()
+	}
 	return m
 }
 
 func parseDeliveryAttachment(v any) (VersionDeliveryAttachment, error) {
-	optional := []string{"title", "message", "recipient_label", "purpose"}
+	optional := []string{"delivery_id", "title", "message", "recipient_label", "purpose", "sender_profile"}
 	m, err := requiredObject(v, []string{"schema", "attachment_id", "created_at"}, optional...)
 	if err != nil {
 		return VersionDeliveryAttachment{}, err
@@ -216,6 +289,14 @@ func parseDeliveryAttachment(v any) (VersionDeliveryAttachment, error) {
 	for _, k := range append([]string{"schema", "attachment_id", "created_at"}, optional...) {
 		raw, present := m[k]
 		if !present {
+			continue
+		}
+		if k == "sender_profile" {
+			profile, err := parseSenderProfile(raw)
+			if err != nil {
+				return a, err
+			}
+			a.SenderProfile = &profile
 			continue
 		}
 		s, ok := raw.(string)
@@ -229,6 +310,9 @@ func parseDeliveryAttachment(v any) (VersionDeliveryAttachment, error) {
 			a.AttachmentID = UUID(s)
 		case "created_at":
 			a.CreatedAt = s
+		case "delivery_id":
+			id := DeliveryID(s)
+			a.DeliveryID = &id
 		case "title":
 			a.Title = &s
 		case "message":
@@ -245,19 +329,15 @@ func parseDeliveryAttachment(v any) (VersionDeliveryAttachment, error) {
 	if err = a.AttachmentID.Validate(); err != nil {
 		return a, err
 	}
+	if a.DeliveryID != nil {
+		if err = UUID(*a.DeliveryID).Validate(); err != nil {
+			return a, err
+		}
+	}
 	if _, err = ParseTimestamp(a.CreatedAt); err != nil {
 		return a, err
 	}
 	return a, nil
-}
-
-// attachmentDigest is H(J(attachment)) with no domain prefix (PKG-VDELIV-031).
-func attachmentDigest(ctx context.Context, a VersionDeliveryAttachment, l Limits) (ContentID, error) {
-	b, err := CanonicalJSON(ctx, a.value(), l)
-	if err != nil {
-		return "", err
-	}
-	return ContentIDForBytes(b), nil
 }
 
 // RepresentationSignature is one envelope under the namespace signatures/

@@ -10,12 +10,15 @@ import (
 	"github.com/orbifabric/package-go/internal/specassets/vdelivery"
 )
 
-// SpecCommit pins the base frozen suite (levels Core Reader .. ZIP Codec).
+// SpecCommit pins the base suite (levels Core Reader .. ZIP Codec): every
+// non-chapter-12 machine asset of the pinned package-spec commit.
 const SpecCommit = specassets.Commit
 
-// VersionDeliverySpecCommit pins the separate Version Delivery snapshot: the
-// d6210ea manifest, vd-* fixtures, chapter 12 schemas, profile, vector and
-// vocabulary. It does not replace or re-pin the base suite.
+// VersionDeliverySpecCommit pins the Version Delivery snapshot: the manifest,
+// every vd-* fixture (Version Delivery Verifier and Version Delivery Receipt
+// Verifier levels), the chapter 12 schemas, profile, vector and vocabulary.
+// It is the same commit as SpecCommit; the two snapshots together are exactly
+// that commit's machine-asset tree.
 const VersionDeliverySpecCommit = vdelivery.Commit
 
 func Assets() fs.FS       { return specassets.FS() }

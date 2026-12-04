@@ -14,6 +14,11 @@ type DeliveryRequest struct {
 	At                          time.Time
 	SignatureIDs                []SignatureID
 	Recipient, Purpose, Channel *string
+	// Title, Message and SenderProfile are optional unsigned display material
+	// of an offline full-history delivery (PKG-DELIVERY-010); they are outside
+	// delivery_digest. An online delivery never calls CreateDelivery.
+	Title, Message *string
+	SenderProfile  *SenderProfile
 }
 
 // CreateDelivery derives identity/subject/signature facts from one stable
@@ -46,9 +51,15 @@ func CreateDelivery(ctx context.Context, source SnapshotSource, request Delivery
 	}
 	// Check caller text/domain/bytes before Host effects and own optional values.
 	selected := map[string]any{}
-	for k, p := range map[string]*string{"recipient": request.Recipient, "purpose": request.Purpose, "channel": request.Channel} {
+	for k, p := range map[string]*string{"recipient": request.Recipient, "purpose": request.Purpose, "channel": request.Channel, "title": request.Title, "message": request.Message} {
 		if p != nil {
 			selected[k] = *p
+		}
+	}
+	if request.SenderProfile != nil {
+		selected["sender_profile"] = request.SenderProfile.value()
+		if _, err = parseSenderProfile(selected["sender_profile"]); err != nil {
+			return out, err
 		}
 	}
 	if err = validateOptionalValue(ctx, selected, l, 0); err != nil {
@@ -144,6 +155,18 @@ func CreateDelivery(ctx context.Context, source SnapshotSource, request Delivery
 	if v, ok := selected["channel"]; ok {
 		s := v.(string)
 		d.Channel = &s
+	}
+	if v, ok := selected["title"]; ok {
+		s := v.(string)
+		d.Title = &s
+	}
+	if v, ok := selected["message"]; ok {
+		s := v.(string)
+		d.Message = &s
+	}
+	if request.SenderProfile != nil {
+		profile := *request.SenderProfile
+		d.SenderProfile = &profile
 	}
 	d, err = validatedDelivery(ctx, d, l)
 	if err != nil {

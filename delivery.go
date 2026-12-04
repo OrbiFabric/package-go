@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"reflect"
+	"slices"
 )
 
 const DeliverySchema = "orbifabric.package.delivery.v1"
@@ -17,23 +18,36 @@ type EvidenceRef struct {
 	Embedded   bool       `json:"embedded"`
 }
 type Delivery struct {
-	Schema        string        `json:"schema"`
-	DeliveryID    DeliveryID    `json:"delivery_id"`
-	PackageID     PackageID     `json:"package_id"`
-	VersionID     VersionID     `json:"package_version_id"`
-	SubjectDigest ContentID     `json:"subject_digest"`
-	CreatedAt     string        `json:"created_at"`
-	Recipient     *string       `json:"recipient,omitempty"`
-	Purpose       *string       `json:"purpose,omitempty"`
-	Channel       *string       `json:"channel,omitempty"`
-	SignatureIDs  []SignatureID `json:"signature_ids"`
-	EvidenceRefs  []EvidenceRef `json:"evidence_refs"`
+	Schema        string     `json:"schema"`
+	DeliveryID    DeliveryID `json:"delivery_id"`
+	PackageID     PackageID  `json:"package_id"`
+	VersionID     VersionID  `json:"package_version_id"`
+	SubjectDigest ContentID  `json:"subject_digest"`
+	CreatedAt     string     `json:"created_at"`
+	Recipient     *string    `json:"recipient,omitempty"`
+	Purpose       *string    `json:"purpose,omitempty"`
+	Channel       *string    `json:"channel,omitempty"`
+	// Title, Message and SenderProfile are unsigned display material
+	// (PKG-DELIVERY-010): outside delivery_digest, so editing them changes no
+	// receipt-bound fact. A Host must label them unsigned and must not take
+	// SenderProfile as the sender's identity on its own.
+	Title         *string        `json:"title,omitempty"`
+	Message       *string        `json:"message,omitempty"`
+	SenderProfile *SenderProfile `json:"sender_profile,omitempty"`
+	SignatureIDs  []SignatureID  `json:"signature_ids"`
+	EvidenceRefs  []EvidenceRef  `json:"evidence_refs"`
 }
 
-var evidenceKinds = []string{"cloud_anchor", "package_witness", "delivery_receipt", "lifecycle_witness"}
+// deliveryEvidenceKinds may be referenced from delivery.json evidence_refs.
+// version_delivery_receipt is not among them: that receipt is never inside a
+// Package or referenced by a Delivery (PKG-VDELIV-065).
+var deliveryEvidenceKinds = []string{"cloud_anchor", "package_witness", "delivery_receipt", "lifecycle_witness"}
+
+// evidenceKinds are every evidence-envelope.v1 kind.
+var evidenceKinds = append(slices.Clone(deliveryEvidenceKinds), VersionDeliveryReceiptKind)
 
 func parseDelivery(v any) (Delivery, error) {
-	m, err := requiredObject(v, []string{"schema", "delivery_id", "package_id", "package_version_id", "subject_digest", "created_at", "signature_ids", "evidence_refs"}, "recipient", "purpose", "channel")
+	m, err := requiredObject(v, []string{"schema", "delivery_id", "package_id", "package_version_id", "subject_digest", "created_at", "signature_ids", "evidence_refs"}, "recipient", "purpose", "channel", "title", "message", "sender_profile")
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -63,6 +77,19 @@ func parseDelivery(v any) (Delivery, error) {
 	d.Channel, err = optionalText(m, "channel")
 	if err != nil {
 		return d, err
+	}
+	if d.Title, err = optionalText(m, "title"); err != nil {
+		return d, err
+	}
+	if d.Message, err = optionalText(m, "message"); err != nil {
+		return d, err
+	}
+	if raw, ok := m["sender_profile"]; ok {
+		profile, err := parseSenderProfile(raw)
+		if err != nil {
+			return d, err
+		}
+		d.SenderProfile = &profile
 	}
 	sigs, ok := m["signature_ids"].([]any)
 	if !ok || len(sigs) == 0 {
@@ -96,7 +123,7 @@ func parseDelivery(v any) (Delivery, error) {
 		}
 		kind := asString(r["kind"])
 		embedded, ok := r["embedded"].(bool)
-		if !ok || !containsText(evidenceKinds, kind) {
+		if !ok || !containsText(deliveryEvidenceKinds, kind) {
 			return d, schemaError("invalid evidence reference kind/flag")
 		}
 		if seen[id] {
@@ -114,7 +141,10 @@ func ReadDelivery(ctx context.Context, r io.Reader, l Limits) (Delivery, error) 
 	}
 	return parseDelivery(v)
 }
-func deliveryValue(d Delivery, refs bool) map[string]any {
+
+// deliveryValue is delivery.json; digest=true omits the fields outside
+// delivery_digest (evidence_refs and the unsigned display material).
+func deliveryValue(d Delivery, digest bool) map[string]any {
 	m := map[string]any{"schema": d.Schema, "delivery_id": string(d.DeliveryID), "package_id": string(d.PackageID), "package_version_id": string(d.VersionID), "subject_digest": string(d.SubjectDigest), "created_at": d.CreatedAt}
 	if d.Recipient != nil {
 		m["recipient"] = *d.Recipient
@@ -130,7 +160,16 @@ func deliveryValue(d Delivery, refs bool) map[string]any {
 		ids = append(ids, string(id))
 	}
 	m["signature_ids"] = ids
-	if refs {
+	if !digest {
+		if d.Title != nil {
+			m["title"] = *d.Title
+		}
+		if d.Message != nil {
+			m["message"] = *d.Message
+		}
+		if d.SenderProfile != nil {
+			m["sender_profile"] = d.SenderProfile.value()
+		}
 		a := make([]any, 0, len(d.EvidenceRefs))
 		for _, r := range d.EvidenceRefs {
 			a = append(a, map[string]any{"evidence_id": string(r.EvidenceID), "kind": r.Kind, "embedded": r.Embedded})
@@ -152,21 +191,23 @@ func validatedDelivery(ctx context.Context, d Delivery, l Limits) (Delivery, err
 	if d.SignatureIDs == nil || d.EvidenceRefs == nil {
 		return Delivery{}, schemaError("Delivery reference arrays must not be null")
 	}
-	v := deliveryValue(d, true)
+	v := deliveryValue(d, false)
 	if err := validateOptionalValue(ctx, v, l, 0); err != nil {
 		return Delivery{}, err
 	}
 	return parseDelivery(v)
 }
 
-// DeliveryDigest excludes only evidence_refs, allowing append without changing
-// receipt-bound identity/creation/recipient/purpose/channel/signature facts.
+// DeliveryDigest is H(J(delivery without evidence_refs, title, message and
+// sender_profile)) (PKG-CONTRACT-015): evidence append and the unsigned
+// display material never change the receipt-bound identity, creation,
+// recipient, purpose, channel or signature facts.
 func DeliveryDigest(ctx context.Context, d Delivery, l Limits) (ContentID, error) {
 	d, err := validatedDelivery(ctx, d, l)
 	if err != nil {
 		return "", err
 	}
-	b, err := CanonicalJSON(ctx, deliveryValue(d, false), l)
+	b, err := CanonicalJSON(ctx, deliveryValue(d, true), l)
 	if err != nil {
 		return "", err
 	}
