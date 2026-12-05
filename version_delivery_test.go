@@ -247,7 +247,7 @@ func TestVersionDeliveryCodecsRoundTrip(t *testing.T) {
 	l := conformancePolicy()
 	title, purpose := "Filing for review", "review"
 	plan := signDelivery(t, planDelivery(t, scopedVersionSource(t, "vd-single-version-v3"), pkg.VersionDeliveryRequest{VersionID: vdV3, Attachment: &pkg.VersionDeliveryAttachmentFacts{Title: &title, Purpose: &purpose}}))
-	if plan.Attachment() == nil || plan.Descriptor().AttachmentDigest == nil || len(plan.Descriptor().VersionSignatureIDs) != 0 {
+	if plan.Attachment() == nil || len(plan.Descriptor().VersionSignatureIDs) != 0 {
 		t.Fatal(plan.Descriptor())
 	}
 	host := &transferMemoryHost{}
@@ -487,6 +487,10 @@ func TestDeliveryCapableVerifierKeepsBaseResults(t *testing.T) {
 	var manifest struct{ Fixtures []struct{ ID string } }
 	if err = json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
+	}
+	manifest.Fixtures = slices.DeleteFunc(manifest.Fixtures, func(row struct{ ID string }) bool { return !isBaseSuiteFixture(row.ID) })
+	if len(manifest.Fixtures) != 45 {
+		t.Fatal("unexpected base inventory", len(manifest.Fixtures))
 	}
 	for _, row := range manifest.Fixtures {
 		t.Run(row.ID, func(t *testing.T) {

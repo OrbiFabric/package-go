@@ -1,6 +1,6 @@
 # SDK foundation (S01)
 
-Protocol authority: [package-spec at 181f9c2048b7cad346044a6fa4a15096166e83d4](https://github.com/OrbiFabric/package-spec/tree/181f9c2048b7cad346044a6fa4a15096166e83d4), primary Chinese contracts PKG-CONTRACT-001/005/019/020/021. The SDK does not define or modify authority. Apache-2.0 applies; embedded assets retain the upstream LICENSE/NOTICE.
+Protocol authority: [package-spec at b5345575d66b5eba116a8ef0733aab9b53d550c5](https://github.com/OrbiFabric/package-spec/tree/b5345575d66b5eba116a8ef0733aab9b53d550c5) (`SpecCommit`; this foundation was first written against `181f9c2`), primary Chinese contracts PKG-CONTRACT-001/005/019/020/021. The SDK does not define or modify authority. Apache-2.0 applies; embedded assets retain the upstream LICENSE/NOTICE.
 
 Module: `github.com/orbifabric/package-go`, package `packagego`; minimum Go 1.23. APIs remain provisional during staged implementation.
 

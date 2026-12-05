@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Package vdelivery holds verbatim Version Delivery machine assets from a
-// newer pinned public spec commit than the base snapshot in specassets. The
-// two snapshots are separate: the base frozen suite stays at its own pin.
+// Package vdelivery holds the verbatim Version Delivery machine assets
+// (chapter 12: the vd-* fixtures, chapter 12 schemas, profile, vector, plus
+// the shared manifest and vocabulary). Both snapshots are pinned at the same
+// package-spec commit; together they are exactly its machine-asset tree.
 // This snapshot is reference input, never a second source of protocol authority.
 package vdelivery
 
@@ -15,7 +16,7 @@ import (
 )
 
 // Commit is the package-spec commit these assets were copied from verbatim.
-const Commit = "d6210ea230a629d550eab3ab741593c5645463b8"
+const Commit = "b5345575d66b5eba116a8ef0733aab9b53d550c5"
 
 //go:embed data checksums.json
 var snapshot embed.FS
