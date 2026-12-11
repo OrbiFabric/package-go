@@ -44,17 +44,6 @@
       },
       "uniqueItems": true
     },
-    "attachment_digest": {
-      "anyOf": [
-        {
-          "type": "string",
-          "pattern": "^sha256:[0-9a-f]{64}$"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
     "created_at": {
       "type": "string",
       "format": "date-time",
@@ -72,7 +61,6 @@
     "content_commitment",
     "payload_carrier",
     "version_signature_ids",
-    "attachment_digest",
     "created_at"
   ],
   "additionalProperties": false

@@ -12,9 +12,13 @@ import (
 
 const EvidenceEnvelopeSchema = "orbifabric.package.evidence-envelope.v1"
 
-// EvidenceSubject is the closed discriminated union of four subject schemas.
-// Only Receipt has Delivery facts and only Lifecycle has Event facts. Empty
-// unused fields are omitted; inappropriate nonempty variant fields reject.
+// EvidenceSubject is the closed discriminated union of the five subject
+// schemas, selected by the envelope kind. Only delivery_receipt has Delivery
+// facts, only lifecycle_witness has Event facts, and only
+// version_delivery_receipt has the representation/artifact/ref facts and no
+// VersionSubjectDigest (PKG-VDELIV-065). Outcome belongs to both receipt
+// kinds. Empty unused fields are omitted; inappropriate nonempty variant
+// fields reject.
 type EvidenceSubject struct {
 	Schema               string
 	EvidenceID           EvidenceID
@@ -29,6 +33,15 @@ type EvidenceSubject struct {
 	Outcome              string
 	EventID              EventID
 	EventDigest          ContentID
+	// Single-version delivery receipt facts (kind version_delivery_receipt):
+	// the receipted representation, the digest of the artifact bytes the
+	// recipient obtained, and opaque Host references of the delivery record
+	// and recipient record (never e-mail, names, link tokens or access codes).
+	RepresentationID     RepresentationID
+	RepresentationDigest ContentID
+	ArtifactDigest       ContentID
+	DeliveryRef          string
+	RecipientRef         string
 }
 
 func EvidenceSubjectSchema(kind string) (string, error) {
@@ -37,23 +50,10 @@ func EvidenceSubjectSchema(kind string) (string, error) {
 	}
 	return "orbifabric.package." + strings.ReplaceAll(kind, "_", "-") + "-subject.v1", nil
 }
-func subjectValue(s EvidenceSubject, kind string) map[string]any {
-	m := map[string]any{"schema": s.Schema, "evidence_id": string(s.EvidenceID), "package_id": string(s.PackageID), "package_version_id": string(s.VersionID), "version_subject_digest": string(s.VersionSubjectDigest), "issuer": s.Issuer, "created_at": s.CreatedAt, "observed_at": s.ObservedAt}
-	if kind == "delivery_receipt" {
-		m["delivery_id"] = string(s.DeliveryID)
-		m["delivery_digest"] = string(s.DeliveryDigest)
-		m["outcome"] = s.Outcome
-	}
-	if kind == "lifecycle_witness" {
-		m["event_id"] = string(s.EventID)
-		m["event_digest"] = string(s.EventDigest)
-	}
-	return m
-}
-func parseEvidenceSubject(v any, kind string) (EvidenceSubject, error) {
-	schema, err := EvidenceSubjectSchema(kind)
-	if err != nil {
-		return EvidenceSubject{}, err
+
+func evidenceSubjectFields(kind string) []string {
+	if kind == VersionDeliveryReceiptKind {
+		return []string{"schema", "evidence_id", "package_id", "package_version_id", "representation_id", "representation_digest", "artifact_digest", "issuer", "delivery_ref", "recipient_ref", "created_at", "observed_at", "outcome"}
 	}
 	fields := []string{"schema", "evidence_id", "package_id", "package_version_id", "version_subject_digest", "issuer", "created_at", "observed_at"}
 	if kind == "delivery_receipt" {
@@ -62,6 +62,40 @@ func parseEvidenceSubject(v any, kind string) (EvidenceSubject, error) {
 	if kind == "lifecycle_witness" {
 		fields = append(fields, "event_id", "event_digest")
 	}
+	return fields
+}
+
+func subjectValue(s EvidenceSubject, kind string) map[string]any {
+	all := map[string]any{"schema": s.Schema, "evidence_id": string(s.EvidenceID), "package_id": string(s.PackageID), "package_version_id": string(s.VersionID), "version_subject_digest": string(s.VersionSubjectDigest), "issuer": s.Issuer, "created_at": s.CreatedAt, "observed_at": s.ObservedAt,
+		"delivery_id": string(s.DeliveryID), "delivery_digest": string(s.DeliveryDigest), "outcome": s.Outcome, "event_id": string(s.EventID), "event_digest": string(s.EventDigest),
+		"representation_id": string(s.RepresentationID), "representation_digest": string(s.RepresentationDigest), "artifact_digest": string(s.ArtifactDigest), "delivery_ref": s.DeliveryRef, "recipient_ref": s.RecipientRef}
+	m := map[string]any{}
+	for _, k := range evidenceSubjectFields(kind) {
+		m[k] = all[k]
+	}
+	return m
+}
+
+// validHostRef is ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ (PKG-VDELIV-065).
+func validHostRef(s string) bool {
+	if len(s) < 1 || len(s) > 128 {
+		return false
+	}
+	for i, r := range s {
+		alnum := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
+		if !alnum && (i == 0 || !strings.ContainsRune("._:-", r)) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseEvidenceSubject(v any, kind string) (EvidenceSubject, error) {
+	schema, err := EvidenceSubjectSchema(kind)
+	if err != nil {
+		return EvidenceSubject{}, err
+	}
+	fields := evidenceSubjectFields(kind)
 	m, err := closedObject(v, fields...)
 	if err != nil {
 		return EvidenceSubject{}, err
@@ -71,7 +105,7 @@ func parseEvidenceSubject(v any, kind string) (EvidenceSubject, error) {
 			return EvidenceSubject{}, schemaError("evidence subject field must be text")
 		}
 	}
-	s := EvidenceSubject{Schema: asString(m["schema"]), EvidenceID: EvidenceID(asString(m["evidence_id"])), PackageID: PackageID(asString(m["package_id"])), VersionID: VersionID(asString(m["package_version_id"])), VersionSubjectDigest: ContentID(asString(m["version_subject_digest"])), Issuer: asString(m["issuer"]), CreatedAt: asString(m["created_at"]), ObservedAt: asString(m["observed_at"])}
+	s := EvidenceSubject{Schema: asString(m["schema"]), EvidenceID: EvidenceID(asString(m["evidence_id"])), PackageID: PackageID(asString(m["package_id"])), VersionID: VersionID(asString(m["package_version_id"])), Issuer: asString(m["issuer"]), CreatedAt: asString(m["created_at"]), ObservedAt: asString(m["observed_at"])}
 	if s.Schema != schema || s.Issuer == "" {
 		return s, schemaError("invalid evidence subject schema/issuer")
 	}
@@ -80,24 +114,45 @@ func parseEvidenceSubject(v any, kind string) (EvidenceSubject, error) {
 			return s, err
 		}
 	}
-	if err = s.VersionSubjectDigest.Validate(); err != nil {
-		return s, err
-	}
 	for _, at := range []string{s.CreatedAt, s.ObservedAt} {
 		if _, err = ParseTimestamp(at); err != nil {
+			return s, err
+		}
+	}
+	if kind == VersionDeliveryReceiptKind {
+		s.RepresentationID = RepresentationID(asString(m["representation_id"]))
+		s.RepresentationDigest = ContentID(asString(m["representation_digest"]))
+		s.ArtifactDigest = ContentID(asString(m["artifact_digest"]))
+		s.DeliveryRef, s.RecipientRef = asString(m["delivery_ref"]), asString(m["recipient_ref"])
+		if err = UUID(s.RepresentationID).Validate(); err != nil {
+			return s, err
+		}
+		for _, id := range []ContentID{s.RepresentationDigest, s.ArtifactDigest} {
+			if err = id.Validate(); err != nil {
+				return s, err
+			}
+		}
+		if !validHostRef(s.DeliveryRef) || !validHostRef(s.RecipientRef) {
+			return s, schemaError("invalid receipt delivery_ref/recipient_ref")
+		}
+	} else {
+		s.VersionSubjectDigest = ContentID(asString(m["version_subject_digest"]))
+		if err = s.VersionSubjectDigest.Validate(); err != nil {
 			return s, err
 		}
 	}
 	if kind == "delivery_receipt" {
 		s.DeliveryID = DeliveryID(asString(m["delivery_id"]))
 		s.DeliveryDigest = ContentID(asString(m["delivery_digest"]))
-		s.Outcome = asString(m["outcome"])
 		if err = UUID(s.DeliveryID).Validate(); err != nil {
 			return s, err
 		}
 		if err = s.DeliveryDigest.Validate(); err != nil {
 			return s, err
 		}
+	}
+	if kind == "delivery_receipt" || kind == VersionDeliveryReceiptKind {
+		s.Outcome = asString(m["outcome"])
 		if !containsText([]string{"received", "verified", "rejected"}, s.Outcome) {
 			return s, schemaError("invalid receipt outcome")
 		}
@@ -115,11 +170,20 @@ func parseEvidenceSubject(v any, kind string) (EvidenceSubject, error) {
 	return s, nil
 }
 func validatedEvidenceSubject(ctx context.Context, s EvidenceSubject, kind string, l Limits) (EvidenceSubject, error) {
-	if kind != "delivery_receipt" && (s.DeliveryID != "" || s.DeliveryDigest != "" || s.Outcome != "") {
+	if kind != "delivery_receipt" && (s.DeliveryID != "" || s.DeliveryDigest != "") {
 		return EvidenceSubject{}, schemaError("non-receipt carries Delivery facts")
+	}
+	if kind != "delivery_receipt" && kind != VersionDeliveryReceiptKind && s.Outcome != "" {
+		return EvidenceSubject{}, schemaError("non-receipt carries an outcome")
 	}
 	if kind != "lifecycle_witness" && (s.EventID != "" || s.EventDigest != "") {
 		return EvidenceSubject{}, schemaError("non-lifecycle carries Event facts")
+	}
+	if kind != VersionDeliveryReceiptKind && (s.RepresentationID != "" || s.RepresentationDigest != "" || s.ArtifactDigest != "" || s.DeliveryRef != "" || s.RecipientRef != "") {
+		return EvidenceSubject{}, schemaError("non-single-version receipt carries representation facts")
+	}
+	if kind == VersionDeliveryReceiptKind && s.VersionSubjectDigest != "" {
+		return EvidenceSubject{}, schemaError("single-version receipt carries a VersionSubject digest")
 	}
 	v := subjectValue(s, kind)
 	if err := validateOptionalValue(ctx, v, l, 0); err != nil {

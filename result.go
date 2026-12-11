@@ -17,6 +17,10 @@ type ReasonCode string
 type RepresentationState string
 type PayloadState string
 
+// AttachmentState reports the unsigned attachment.json of a single-version
+// representation (PKG-VDELIV-073). It never changes another dimension.
+type AttachmentState string
+
 const (
 	Recognized                         Recognition       = "RECOGNIZED"
 	NotPackage                         Recognition       = "NOT_PACKAGE"
@@ -76,6 +80,12 @@ const (
 	ReasonVersionPayloadMismatch       ReasonCode        = "VERSION_PAYLOAD_MISMATCH"
 	ReasonRepresentationBinding        ReasonCode        = "REPRESENTATION_BINDING_MISMATCH"
 	ReasonInvalidRepresentation        ReasonCode        = "INVALID_REPRESENTATION"
+	// ReasonInvalidAttachment describes only the attachment dimension; it
+	// never rejects or downgrades the artifact (PKG-VDELIV-073).
+	ReasonInvalidAttachment ReasonCode = "INVALID_ATTACHMENT"
+	// Single-version delivery receipt results (PKG-VDELIV-066).
+	ReasonReceiptRepresentationMismatch ReasonCode = "RECEIPT_REPRESENTATION_MISMATCH"
+	ReasonReceiptArtifactMismatch       ReasonCode = "RECEIPT_ARTIFACT_MISMATCH"
 
 	RepresentationCompletePackage RepresentationState = "COMPLETE_PACKAGE"
 	RepresentationSingleVersion   RepresentationState = "SINGLE_VERSION"
@@ -83,6 +93,12 @@ const (
 	PayloadExact                  PayloadState        = "EXACT"
 	PayloadMismatch               PayloadState        = "MISMATCH"
 	PayloadNotChecked             PayloadState        = "NOT_CHECKED"
+	// AttachmentPresentUnsigned: attachment.json parses and passes its v1
+	// schema. It says nothing about the truth or origin of its content.
+	AttachmentPresentUnsigned AttachmentState = "PRESENT_UNSIGNED"
+	AttachmentAbsent          AttachmentState = "ABSENT"
+	AttachmentInvalid         AttachmentState = "INVALID"
+	AttachmentNotChecked      AttachmentState = "NOT_CHECKED"
 )
 
 type Result struct {
@@ -105,7 +121,11 @@ type Result struct {
 	// stays VersionSignature-only.
 	RepresentationIdentity IdentityState      `json:"representation_identity"`
 	SealedContext          SealedContextState `json:"sealed_context"`
-	ReasonCodes            []ReasonCode       `json:"reason_codes"`
+	// Attachment is the unsigned attachment.json of a single-version
+	// representation; NOT_CHECKED for any other input or when structure is
+	// INVALID. INVALID here never rejects or downgrades the artifact.
+	Attachment  AttachmentState `json:"attachment"`
+	ReasonCodes []ReasonCode    `json:"reason_codes"`
 }
 
 // UncheckedResult never advertises successful checks. Recognition has no
@@ -117,7 +137,7 @@ func UncheckedResult() Result {
 		Evidence: EvidenceNotChecked, Online: OnlineNotRequested,
 		Representation: RepresentationNotChecked, VersionPayload: PayloadNotChecked,
 		RepresentationSignature: SignatureNotChecked, RepresentationIdentity: IdentityUnknown,
-		SealedContext: SealedContextNotChecked, ReasonCodes: []ReasonCode{}}
+		SealedContext: SealedContextNotChecked, Attachment: AttachmentNotChecked, ReasonCodes: []ReasonCode{}}
 }
 
 func (r *Result) AddReason(code ReasonCode) {

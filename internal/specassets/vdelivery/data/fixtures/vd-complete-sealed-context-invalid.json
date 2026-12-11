@@ -101,6 +101,7 @@
     "version_payload": "NOT_CHECKED",
     "representation_signature": "NOT_CHECKED",
     "representation_identity": "UNKNOWN",
-    "sealed_context": "INVALID"
+    "sealed_context": "INVALID",
+    "attachment": "NOT_CHECKED"
   }
 }

@@ -227,6 +227,7 @@ func TestS11SharedVerifierResults(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
+	manifest.Fixtures = slices.DeleteFunc(manifest.Fixtures, func(row struct{ ID string }) bool { return !isBaseSuiteFixture(row.ID) })
 	if len(manifest.Fixtures) != 45 {
 		t.Fatal("unexpected authority inventory", len(manifest.Fixtures))
 	}
